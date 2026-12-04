@@ -237,6 +237,16 @@ impl InboundRequest {
             .as_ref()
             .ok_or_else(|| anyhow!("Missing required fields"))?;
 
+        // Wi-Fi Direct experiment: what the phone says it can upgrade to.
+        info!(
+            "ConnectionRequest: remote can upgrade to {:?}",
+            connection_request.mediums().collect::<Vec<_>>()
+        );
+        debug!(
+            "ConnectionRequest: medium_metadata {:?}",
+            connection_request.medium_metadata
+        );
+
         let endpoint_info = connection_request
             .endpoint_info
             .as_ref()
@@ -745,6 +755,12 @@ impl InboundRequest {
             location_nearby_connections::v1_frame::FrameType::KeepAlive => {
                 trace!("Sending keepalive");
                 self.send_keepalive(true).await?;
+            }
+            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeRetry => {
+                self.handle_bandwidth_upgrade_retry(v1_frame).await?;
+            }
+            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
+                log_bandwidth_upgrade_negotiation(v1_frame);
             }
             _ => {
                 error!("Unhandled offline frame encrypted: {:?}", offline);
@@ -1329,6 +1345,53 @@ impl InboundRequest {
         Ok(())
     }
 
+    /// Wi-Fi Direct experiment. Logs the phone's BANDWIDTH_UPGRADE_RETRY frame.
+    /// When it asks for our mediums and RQS_ADVERTISE_WIFI_DIRECT=1 is set,
+    /// answers that we can upgrade to Wi-Fi Direct. Without the variable,
+    /// nothing is sent, exactly like before.
+    async fn handle_bandwidth_upgrade_retry(
+        &mut self,
+        v1_frame: &location_nearby_connections::V1Frame,
+    ) -> Result<(), anyhow::Error> {
+        let Some(retry) = v1_frame.bandwidth_upgrade_retry.as_ref() else {
+            warn!("BandwidthUpgradeRetry: frame without a body");
+            return Ok(());
+        };
+
+        info!(
+            "BandwidthUpgradeRetry: remote can upgrade to {:?}, is_request={:?}",
+            retry.supported_medium().collect::<Vec<_>>(),
+            retry.is_request
+        );
+
+        let advertise = std::env::var("RQS_ADVERTISE_WIFI_DIRECT").is_ok_and(|v| v == "1");
+        if retry.is_request() && advertise {
+            info!("BandwidthUpgradeRetry: answering that we support WifiDirect");
+            let frame = location_nearby_connections::OfflineFrame {
+                version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                v1: Some(location_nearby_connections::V1Frame {
+                    r#type: Some(
+                        location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeRetry
+                            .into(),
+                    ),
+                    bandwidth_upgrade_retry: Some(
+                        location_nearby_connections::BandwidthUpgradeRetryFrame {
+                            supported_medium: vec![
+                                location_nearby_connections::bandwidth_upgrade_retry_frame::Medium::WifiDirect
+                                    .into(),
+                            ],
+                            is_request: Some(false),
+                        },
+                    ),
+                    ..Default::default()
+                }),
+            };
+            self.encrypt_and_send(&frame).await?;
+        }
+
+        Ok(())
+    }
+
     async fn send_keepalive(&mut self, ack: bool) -> Result<(), anyhow::Error> {
         let ack_frame = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
@@ -1414,5 +1477,51 @@ impl InboundRequest {
         // some spare time to process channel's message. Otherwise it
         // get spammed by new requests. Currently set to 10 micro secs.
         tokio::time::sleep(SANITY_DURATION).await;
+    }
+}
+
+/// Wi-Fi Direct experiment: logs an upgrade offer from the phone, without
+/// printing any password (only its length).
+fn log_bandwidth_upgrade_negotiation(v1_frame: &location_nearby_connections::V1Frame) {
+    let Some(bwu) = v1_frame.bandwidth_upgrade_negotiation.as_ref() else {
+        warn!("BandwidthUpgradeNegotiation: frame without a body");
+        return;
+    };
+    info!("BandwidthUpgradeNegotiation: event {:?}", bwu.event_type());
+
+    let Some(path) = bwu.upgrade_path_info.as_ref() else {
+        return;
+    };
+    info!(
+        "BandwidthUpgradeNegotiation: medium {:?}, supports_disabling_encryption={:?}, supports_client_introduction_ack={:?}",
+        path.medium(),
+        path.supports_disabling_encryption,
+        path.supports_client_introduction_ack
+    );
+    if let Some(c) = path.wifi_direct_credentials.as_ref() {
+        info!(
+            "  WifiDirect: ssid={:?} password_len={} port={:?} frequency={:?} gateway={:?}",
+            c.ssid,
+            c.password.as_ref().map_or(0, |p| p.len()),
+            c.port,
+            c.frequency,
+            c.gateway
+        );
+    }
+    if let Some(c) = path.wifi_hotspot_credentials.as_ref() {
+        info!(
+            "  WifiHotspot: ssid={:?} password_len={} port={:?} frequency={:?} gateway={:?}",
+            c.ssid,
+            c.password.as_ref().map_or(0, |p| p.len()),
+            c.port,
+            c.frequency,
+            c.gateway
+        );
+    }
+    if let Some(s) = path.wifi_lan_socket.as_ref() {
+        info!("  WifiLan: ip={:?} port={:?}", s.ip_address, s.wifi_port);
+    }
+    if let Some(b) = path.bluetooth_credentials.as_ref() {
+        info!("  Bluetooth: {:?}", b);
     }
 }
