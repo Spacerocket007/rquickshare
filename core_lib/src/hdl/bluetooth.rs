@@ -35,6 +35,11 @@ const SERVICE_UUID: Uuid = Uuid::from_u128(0xa82efa21_ae5c_3dde_9bbc_f16da7b16c5
 /// Connections scans for (kCopresenceServiceUuid).
 const COPRESENCE_UUID: Uuid = Uuid::from_u128(0x0000fef3_0000_1000_8000_00805f9b34fb);
 
+/// RFCOMM channel we listen on. Without an explicit channel BlueZ publishes
+/// an SDP record with no RFCOMM entry, and the phone hangs up after the
+/// lookup. Any free channel works: the phone reads it from SDP.
+const RFCOMM_CHANNEL: u16 = 23;
+
 /// First 3 bytes of SHA-256("NearbySharing"), as in the mDNS service name.
 const SERVICE_ID_HASH: [u8; 3] = [0xFC, 0x9F, 0x5E];
 
@@ -128,6 +133,7 @@ impl BluetoothServer {
             uuid: SERVICE_UUID,
             name: Some("NearbySharing".to_string()),
             role: Some(Role::Server),
+            channel: Some(RFCOMM_CHANNEL),
             // Android connects with an insecure RFCOMM socket: no pairing.
             require_authentication: Some(false),
             require_authorization: Some(false),
@@ -144,7 +150,7 @@ impl BluetoothServer {
         adapter.set_discoverable_timeout(0).await?;
         adapter.set_discoverable(true).await?;
         info!(
-            "{INNER_NAME}: listening for RFCOMM {SERVICE_UUID} on {} as {bt_name}",
+            "{INNER_NAME}: listening for RFCOMM {SERVICE_UUID} (channel {RFCOMM_CHANNEL}) on {} as {bt_name}",
             adapter.address().await?
         );
 
