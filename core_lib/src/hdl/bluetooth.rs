@@ -202,7 +202,13 @@ impl BluetoothServer {
         info!(
             "{INNER_NAME}: Bluetooth name was {old_alias:?}. If it doesn't come back, run: bluetoothctl system-alias \"{old_alias}\""
         );
-        adapter.set_alias(bt_name.clone()).await?;
+        // Test: does the phone need the coded name, or is the BLE
+        // advertisement (which carries our address) enough?
+        if std::env::var("RQS_BT_KEEP_NAME").is_ok_and(|v| v == "1") {
+            info!("{INNER_NAME}: keeping the Bluetooth name {old_alias:?} (RQS_BT_KEEP_NAME=1)");
+        } else {
+            adapter.set_alias(bt_name.clone()).await?;
+        }
         adapter.set_discoverable_timeout(0).await?;
         adapter.set_discoverable(true).await?;
         info!(
