@@ -38,8 +38,8 @@ impl Hotspot {
         let password = random(16);
         info!("Hotspot: starting {ssid}");
         // Speed first: on a 2.4 GHz connection the helper pauses it for the
-        // transfer to use 5 GHz. RQS_HOTSPOT_KEEP_WIFI=1 keeps it instead.
-        let pref = if std::env::var("RQS_HOTSPOT_KEEP_WIFI").is_ok_and(|v| v == "1") {
+        // transfer to use 5 GHz. The "keep Wi-Fi" setting keeps it instead.
+        let pref = if crate::config::keep_wifi() {
             "keep"
         } else {
             "fast"

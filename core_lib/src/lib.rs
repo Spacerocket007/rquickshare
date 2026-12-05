@@ -24,6 +24,8 @@ use crate::manager::TcpServer;
 
 pub mod channel;
 pub mod errors;
+mod config;
+pub use config::set_offline_transfers;
 pub mod hdl;
 pub mod manager;
 pub mod utils;
@@ -166,9 +168,9 @@ impl RQS {
             }
         }
 
-        // Experimental: also accept connections over Bluetooth (RQS_BLUETOOTH=1).
+        // Transfers without a shared network: accept connections over Bluetooth.
         #[cfg(all(feature = "experimental", target_os = "linux"))]
-        if std::env::var("RQS_BLUETOOTH").is_ok_and(|v| v == "1") {
+        if config::bluetooth_enabled() {
             let bt = hdl::BluetoothServer::new(
                 endpoint_id[..4].try_into()?,
                 self.message_sender.clone(),

@@ -60,6 +60,8 @@ pub struct InboundRequest {
     bwu: Option<Box<BwuHost>>,
     // When the UI was last told about file progress.
     last_progress: Option<std::time::Instant>,
+    // Came in over Bluetooth (and may move to a hotspot).
+    pub(crate) via_bluetooth: bool,
 }
 
 /// State of a bandwidth upgrade where the laptop hosts a Wi-Fi Direct group.
@@ -108,6 +110,7 @@ impl InboundRequest {
             header_len: 0,
             bwu: None,
             last_progress: None,
+            via_bluetooth: false,
         }
     }
 
@@ -1199,9 +1202,12 @@ impl InboundRequest {
         // Like Android and Windows, the receiver asks for the faster medium
         // right after accepting. RQS_BWU=request asks the phone to host Wi-Fi
         // Direct (we would join as a client); for now we only log its answer.
-        match std::env::var("RQS_BWU").as_deref() {
-            Ok("request") => self.send_upgrade_path_request().await?,
-            Ok(mode @ ("host" | "hotspot")) => {
+        // Only a Bluetooth connection needs a faster link; one that came in
+        // over the local network is already on Wi-Fi.
+        let mode = if self.via_bluetooth { crate::config::upgrade_mode() } else { None };
+        match mode.as_deref() {
+            Some("request") => self.send_upgrade_path_request().await?,
+            Some(mode @ ("host" | "hotspot")) => {
                 if let Err(e) = self.start_bwu_host(mode == "hotspot").await {
                     warn!("BandwidthUpgrade: staying on the current connection: {e}");
                     self.bwu = None;
@@ -1743,7 +1749,7 @@ impl InboundRequest {
 
         // Answer when asked, and also once per connection without being asked:
         // the phone only shares its list and never asks for ours.
-        let advertise = std::env::var("RQS_ADVERTISE_WIFI_DIRECT").is_ok_and(|v| v == "1");
+        let advertise = crate::config::advertise_wifi_direct();
         if advertise && (retry.is_request() || !self.state.sent_bwu_retry) {
             self.state.sent_bwu_retry = true;
             info!("BandwidthUpgradeRetry: telling the remote we support [WifiDirect, WifiLan]");

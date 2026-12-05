@@ -120,10 +120,21 @@ impl BluetoothServer {
         let adapter = session.default_adapter().await?;
         adapter.set_powered(true).await?;
 
-        // Remember the adapter's settings, to put them back when we stop.
-        let old_alias = adapter.alias().await?;
-        let old_discoverable = adapter.is_discoverable().await?;
-        let old_timeout = adapter.discoverable_timeout().await?;
+        // Remember the adapter's settings, to put them back when we stop. A
+        // run that was killed before it could do that left them in a file:
+        // those are the real ones.
+        let (old_alias, old_discoverable, old_timeout) = match saved_adapter_state() {
+            Some(saved) => {
+                info!("{INNER_NAME}: restoring Bluetooth name {:?} from a previous run", saved.0);
+                saved
+            }
+            None => (
+                adapter.alias().await?,
+                adapter.is_discoverable().await?,
+                adapter.discoverable_timeout().await?,
+            ),
+        };
+        save_adapter_state(&old_alias, old_discoverable, old_timeout);
 
         let device_name = DEVICE_NAME.read().unwrap().clone();
         let endpoint_info =
@@ -259,13 +270,50 @@ impl BluetoothServer {
                 warn!("{INNER_NAME}: couldn't restore Bluetooth {what}: {e}");
             }
         }
+        clear_adapter_state();
         result
+    }
+}
+
+/// Where the adapter's own name and visibility are kept while we change them,
+/// so a crashed or killed run can be undone by the next one.
+fn adapter_state_file() -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))?;
+    Some(dir.join("rqs").join("bluetooth-adapter"))
+}
+
+fn saved_adapter_state() -> Option<(String, bool, u32)> {
+    let text = std::fs::read_to_string(adapter_state_file()?).ok()?;
+    let mut lines = text.lines();
+    let alias = lines.next()?.to_string();
+    let discoverable = lines.next()? == "1";
+    let timeout = lines.next()?.parse().ok()?;
+    Some((alias, discoverable, timeout))
+}
+
+fn save_adapter_state(alias: &str, discoverable: bool, timeout: u32) {
+    let Some(path) = adapter_state_file() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = format!("{alias}\n{}\n{timeout}\n", if discoverable { 1 } else { 0 });
+    if let Err(e) = std::fs::write(&path, text) {
+        warn!("{INNER_NAME}: couldn't save the Bluetooth name to {}: {e}", path.display());
+    }
+}
+
+fn clear_adapter_state() {
+    if let Some(path) = adapter_state_file() {
+        let _ = std::fs::remove_file(path);
     }
 }
 
 /// Runs one Bluetooth connection through the same code as Wi-Fi connections.
 async fn handle_client(stream: bluer::rfcomm::Stream, id: String, sender: Sender<ChannelMessage>) {
     let mut ir = InboundRequest::new(stream, id.clone(), sender.clone());
+    ir.via_bluetooth = true;
 
     loop {
         if let Err(e) = ir.handle().await {
