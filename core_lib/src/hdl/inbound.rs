@@ -253,6 +253,13 @@ impl InboundRequest {
             "ConnectionRequest: medium_metadata {:?}",
             connection_request.medium_metadata
         );
+        if let Some(meta) = connection_request.medium_metadata.as_ref() {
+            info!(
+                "ConnectionRequest: remote medium_role {:?}, wifi_direct_auth_types {:?}",
+                meta.medium_role,
+                meta.supported_wifi_direct_auth_types().collect::<Vec<_>>()
+            );
+        }
 
         let endpoint_info = connection_request
             .endpoint_info
@@ -1115,6 +1122,13 @@ impl InboundRequest {
 
         self.send_encrypted_frame(&frame).await?;
 
+        // Like Android and Windows, the receiver asks for the faster medium
+        // right after accepting. RQS_BWU=request asks the phone to host Wi-Fi
+        // Direct (we would join as a client); for now we only log its answer.
+        if std::env::var("RQS_BWU").is_ok_and(|v| v == "request") {
+            self.send_upgrade_path_request().await?;
+        }
+
         self.update_state(
             |e| {
                 e.state = TransferState::ReceivingFiles;
@@ -1124,6 +1138,52 @@ impl InboundRequest {
         .await;
 
         Ok(())
+    }
+
+    async fn send_upgrade_path_request(&mut self) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+            upgrade_path_info, EventType, UpgradePathInfo,
+        };
+        use location_nearby_connections::medium_metadata::WifiDirectAuthType;
+
+        info!("BandwidthUpgrade: asking the remote to host Wi-Fi Direct (UPGRADE_PATH_REQUEST)");
+        let frame = location_nearby_connections::OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(location_nearby_connections::V1Frame {
+                r#type: Some(
+                    location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
+                        .into(),
+                ),
+                bandwidth_upgrade_negotiation: Some(
+                    location_nearby_connections::BandwidthUpgradeNegotiationFrame {
+                        event_type: Some(EventType::UpgradePathRequest.into()),
+                        upgrade_path_info: Some(UpgradePathInfo {
+                            medium: Some(upgrade_path_info::Medium::WifiDirect.into()),
+                            supports_client_introduction_ack: Some(true),
+                            upgrade_path_request: Some(upgrade_path_info::UpgradePathRequest {
+                                mediums: vec![upgrade_path_info::Medium::WifiDirect.into()],
+                                medium_meta_data: Some(location_nearby_connections::MediumMetadata {
+                                    supports_5_ghz: Some(true),
+                                    medium_role: Some(location_nearby_connections::MediumRole {
+                                        support_wifi_direct_group_owner: Some(false),
+                                        support_wifi_direct_group_client: Some(true),
+                                        ..Default::default()
+                                    }),
+                                    supported_wifi_direct_auth_types: vec![
+                                        WifiDirectAuthType::WifiDirectWithPassword.into(),
+                                    ],
+                                    ..Default::default()
+                                }),
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            }),
+        };
+        self.encrypt_and_send(&frame).await
     }
 
     async fn reject_transfer(
@@ -1518,6 +1578,10 @@ fn log_bandwidth_upgrade_negotiation(v1_frame: &location_nearby_connections::V1F
             c.port,
             c.frequency,
             c.gateway
+        );
+        info!(
+            "  WifiDirect: device_name={:?} ipv6={:?}",
+            c.device_name, c.ip_v6_address
         );
     }
     if let Some(c) = path.wifi_hotspot_credentials.as_ref() {
