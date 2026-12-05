@@ -37,7 +37,14 @@ impl Hotspot {
         let ssid = format!("DIRECT-{}-Packet", random(4));
         let password = random(16);
         info!("Hotspot: starting {ssid}");
-        let out = run(&["pkexec", HELPER, "start", &ssid, &password])
+        // Speed first: on a 2.4 GHz connection the helper pauses it for the
+        // transfer to use 5 GHz. RQS_HOTSPOT_KEEP_WIFI=1 keeps it instead.
+        let pref = if std::env::var("RQS_HOTSPOT_KEEP_WIFI").is_ok_and(|v| v == "1") {
+            "keep"
+        } else {
+            "fast"
+        };
+        let out = run(&["pkexec", HELPER, "start", &ssid, &password, pref])
             .await
             .map_err(|e| anyhow!("hotspot helper failed (is it installed? build-aux/hotspot/install.sh): {e}"))?;
         let field = |k: &str| {
