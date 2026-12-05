@@ -74,6 +74,10 @@ pub struct OutboundRequest {
     // is not).
     header: [u8; 4],
     header_len: usize,
+    // The phone dropped the extra encryption layer on the fast link (it's
+    // already WPA-encrypted): frames there go as plain OfflineFrames.
+    phone_plain: bool,
+    plain_frames: bool,
     // Connected over Bluetooth LE: the files move to our hotspot.
     via_ble: bool,
     bwu: Option<Box<BwuHost>>,
@@ -179,6 +183,8 @@ impl OutboundRequest {
             payload,
             header: [0; 4],
             header_len: 0,
+            phone_plain: false,
+            plain_frames: false,
             via_ble,
             bwu: None,
             bwu_attempted: false,
@@ -368,8 +374,13 @@ impl OutboundRequest {
             }
             _ => {
                 debug!("Handling SecureMessage frame");
-                let smsg = SecureMessage::decode(&*frame_data)?;
-                self.decrypt_and_process_secure_message(&smsg).await?;
+                if self.plain_frames {
+                    let offline = location_nearby_connections::OfflineFrame::decode(&*frame_data)?;
+                    self.process_offline_frame(offline).await?;
+                } else {
+                    let smsg = SecureMessage::decode(&*frame_data)?;
+                    self.decrypt_and_process_secure_message(&smsg).await?;
+                }
             }
         }
 
@@ -625,6 +636,13 @@ impl OutboundRequest {
         }
 
         let offline = location_nearby_connections::OfflineFrame::decode(d2d_msg.message())?;
+        self.process_offline_frame(offline).await
+    }
+
+    async fn process_offline_frame(
+        &mut self,
+        offline: location_nearby_connections::OfflineFrame,
+    ) -> Result<(), anyhow::Error> {
         let v1_frame = offline
             .v1
             .as_ref()
@@ -1571,6 +1589,7 @@ impl OutboundRequest {
 
                 let mut old = std::mem::replace(&mut self.socket, Box::new(new_socket));
                 self.header_len = 0;
+                self.plain_frames = self.phone_plain;
                 let _ = old.shutdown().await;
                 drop(old);
                 let pending = self
@@ -1597,6 +1616,8 @@ impl OutboundRequest {
         let Some(path) = frame.upgrade_path_info.as_ref() else {
             return Ok(());
         };
+        self.phone_plain = path.supports_disabling_encryption();
+        info!("BandwidthUpgrade: the phone drops the extra encryption on the fast link: {}", self.phone_plain);
         if self.bwu.is_some() || self.bwu_join.is_some() {
             info!("BandwidthUpgrade: already moving, ignoring another offer");
             return Ok(());
@@ -1774,6 +1795,9 @@ impl OutboundRequest {
         &mut self,
         data: &[u8],
     ) -> Result<location_nearby_connections::OfflineFrame, anyhow::Error> {
+        if self.plain_frames {
+            return Ok(location_nearby_connections::OfflineFrame::decode(data)?);
+        }
         let smsg = SecureMessage::decode(data)?;
         let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
         hmac.update(&smsg.header_and_body);
@@ -2010,6 +2034,9 @@ impl OutboundRequest {
                 b.pending.push(frame.clone());
                 return Ok(());
             }
+        }
+        if self.plain_frames {
+            return self.send_frame(frame.encode_to_vec()).await;
         }
         let d2d_msg = DeviceToDeviceMessage {
             sequence_number: Some(self.get_server_seq_inc().await),
