@@ -246,12 +246,28 @@ impl InboundRequest {
                 info!("RemoteDeviceInfo: {:?}", &rdi);
 
                 // Advance current state
+                // Tell the UI right away who is connecting: the phone shows
+                // "Connecting" as soon as the user taps this device, and the
+                // request with the PIN only follows after the key exchange.
+                // The full metadata replaces this one at the consent step.
+                let early = TransferMetadata {
+                    id: self.state.id.clone(),
+                    source: Some(rdi.clone()),
+                    pin_code: None,
+                    payload_kind: TransferPayloadKind::Files,
+                    payload_preview: None,
+                    payload: None,
+                    total_bytes: 0,
+                    ack_bytes: 0,
+                    link: None,
+                };
                 self.update_state(
                     |e: &mut InnerState| {
                         e.state = TransferState::ReceivedConnectionRequest;
                         e.remote_device_info = Some(rdi);
+                        e.transfer_metadata = Some(early);
                     },
-                    false,
+                    true,
                 )
                 .await;
             }
