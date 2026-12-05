@@ -174,6 +174,7 @@ impl RQS {
             let bt = hdl::BluetoothServer::new(
                 endpoint_id[..4].try_into()?,
                 self.message_sender.clone(),
+                self.ble_sender.subscribe(),
             );
             let ctk = ctoken.clone();
             tracker.spawn(async move {

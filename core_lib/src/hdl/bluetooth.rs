@@ -105,13 +105,20 @@ pub fn gen_ble_advertisement(
 pub struct BluetoothServer {
     endpoint_id: [u8; 4],
     sender: Sender<ChannelMessage>,
+    // "A phone nearby is sharing" events from the BLE listener.
+    nearby: tokio::sync::Mutex<tokio::sync::broadcast::Receiver<()>>,
 }
 
 impl BluetoothServer {
-    pub fn new(endpoint_id: [u8; 4], sender: Sender<ChannelMessage>) -> Self {
+    pub fn new(
+        endpoint_id: [u8; 4],
+        sender: Sender<ChannelMessage>,
+        nearby: tokio::sync::broadcast::Receiver<()>,
+    ) -> Self {
         Self {
             endpoint_id,
             sender,
+            nearby: tokio::sync::Mutex::new(nearby),
         }
     }
 
@@ -202,13 +209,9 @@ impl BluetoothServer {
         info!(
             "{INNER_NAME}: Bluetooth name was {old_alias:?}. If it doesn't come back, run: bluetoothctl system-alias \"{old_alias}\""
         );
-        // Test: does the phone need the coded name, or is the BLE
-        // advertisement (which carries our address) enough?
-        if std::env::var("RQS_BT_KEEP_NAME").is_ok_and(|v| v == "1") {
-            info!("{INNER_NAME}: keeping the Bluetooth name {old_alias:?} (RQS_BT_KEEP_NAME=1)");
-        } else {
-            adapter.set_alias(bt_name.clone()).await?;
-        }
+        // Phones connect without asking to pair only when the adapter has the
+        // coded Quick Share name. Use it only while a phone nearby is sharing,
+        // so the computer shows its own name the rest of the time.
         adapter.set_discoverable_timeout(0).await?;
         adapter.set_discoverable(true).await?;
         info!(
@@ -243,11 +246,34 @@ impl BluetoothServer {
             }
         };
 
+        const CODED_FOR: std::time::Duration = std::time::Duration::from_secs(90);
+        let mut nearby = self.nearby.lock().await;
+        let mut coded_until: Option<tokio::time::Instant> = None;
         let result = loop {
+            let deadline = coded_until;
             tokio::select! {
                 _ = ctk.cancelled() => {
                     info!("{INNER_NAME}: tracker cancelled, stopping");
                     break Ok(());
+                }
+                ev = nearby.recv() => {
+                    if matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        continue;
+                    }
+                    if coded_until.is_none() {
+                        info!("{INNER_NAME}: a phone nearby is sharing, using the Quick Share Bluetooth name");
+                        if let Err(e) = adapter.set_alias(bt_name.clone()).await {
+                            warn!("{INNER_NAME}: couldn't set the Bluetooth name: {e}");
+                        }
+                    }
+                    coded_until = Some(tokio::time::Instant::now() + CODED_FOR);
+                }
+                _ = async move { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                    info!("{INNER_NAME}: nobody sharing nearby, Bluetooth name back to {old_alias:?}");
+                    if let Err(e) = adapter.set_alias(old_alias.clone()).await {
+                        warn!("{INNER_NAME}: couldn't restore the Bluetooth name: {e}");
+                    }
+                    coded_until = None;
                 }
                 request = requests.next() => {
                     let Some(request) = request else {
@@ -258,6 +284,7 @@ impl BluetoothServer {
                     match request.accept() {
                         Ok(stream) => {
                             info!("{INNER_NAME}: accepted {addr}");
+                            coded_until = coded_until.map(|_| tokio::time::Instant::now() + CODED_FOR);
                             tokio::spawn(handle_client(stream, addr.to_string(), self.sender.clone()));
                         }
                         Err(e) => error!("{INNER_NAME}: couldn't accept {addr}: {e}"),
