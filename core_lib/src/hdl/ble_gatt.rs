@@ -53,6 +53,17 @@ const CONTROL_PREFIX: [u8; 3] = [0, 0, 0];
 /// address rotates every few minutes, the endpoint ID stays.
 static PEERS: Lazy<Mutex<HashMap<String, Address>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
+/// Devices already checked, kept across discovery restarts (Packet restarts
+/// discovery on refresh): address -> the phone found there, or None for a
+/// device that isn't a Quick Share phone.
+static CHECKED: Lazy<Mutex<HashMap<Address, Option<FoundPhone>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+/// Devices that couldn't be read: address -> when. Retried after a minute.
+static FAILED: Lazy<Mutex<HashMap<Address, Instant>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Too far away to send to anyway, and most likely not the user's phone.
+const MIN_RSSI: i16 = -80;
+
 /// The address part of a send request for a phone found over BLE.
 pub const BLE_ADDR_PREFIX: &str = "ble:";
 
@@ -85,58 +96,59 @@ impl BleDiscovery {
         let sender = self.sender.clone();
         let reader_ctk = ctk.clone();
         let reader = tokio::spawn(async move {
-            // address -> endpoint ID it advertised
-            let mut known: HashMap<Address, String> = HashMap::new();
             loop {
                 let addr = tokio::select! {
                     _ = reader_ctk.cancelled() => break,
                     a = read_rx.recv() => match a { Some(a) => a, None => break },
                 };
-                if known.contains_key(&addr) {
-                    continue;
-                }
                 // Connected already: a transfer may be using it.
                 if let Ok(d) = reader_adapter.device(addr) {
                     if d.is_connected().await.unwrap_or(false) {
                         continue;
                     }
                 }
-                match tokio::time::timeout(
-                    Duration::from_secs(15),
+                let started = Instant::now();
+                debug!("{INNER_NAME}: reading {addr}");
+                let result = tokio::time::timeout(
+                    Duration::from_secs(12),
                     read_advertisement(&reader_adapter, addr),
                 )
-                .await
-                {
-                    Ok(Ok(Some(found))) => {
-                        info!(
-                            "{INNER_NAME}: {} ({}) at {addr}",
-                            found.name, found.endpoint_id
-                        );
-                        PEERS
-                            .lock()
-                            .unwrap()
-                            .insert(found.endpoint_id.clone(), addr);
-                        known.insert(addr, found.endpoint_id.clone());
-                        let _ = sender.send(EndpointInfo {
-                            fullname: format!("{BLE_ADDR_PREFIX}{}", found.endpoint_id),
-                            id: format!("{BLE_ADDR_PREFIX}{}", found.endpoint_id),
-                            name: Some(found.name),
-                            // Packet builds the send address as "ip:port".
-                            ip: Some("ble".into()),
-                            port: Some(found.endpoint_id),
-                            rtype: Some(found.device_type),
-                            present: Some(true),
-                        });
+                .await;
+                match result {
+                    Ok(Ok(found)) => {
+                        if let Some(f) = &found {
+                            info!(
+                                "{INNER_NAME}: {} ({}) at {addr}, read in {:.1}s",
+                                f.name,
+                                f.endpoint_id,
+                                started.elapsed().as_secs_f32()
+                            );
+                            announce(&sender, addr, f);
+                        } else {
+                            debug!("{INNER_NAME}: {addr} isn't a Quick Share device");
+                        }
+                        CHECKED.lock().unwrap().insert(addr, found);
                     }
-                    Ok(Ok(None)) => {
-                        known.insert(addr, String::new());
+                    Ok(Err(e)) => {
+                        debug!("{INNER_NAME}: reading {addr}: {e}");
+                        FAILED.lock().unwrap().insert(addr, Instant::now());
                     }
-                    Ok(Err(e)) => debug!("{INNER_NAME}: reading {addr}: {e}"),
-                    Err(_) => debug!("{INNER_NAME}: reading {addr}: timed out"),
+                    Err(_) => {
+                        debug!("{INNER_NAME}: reading {addr}: timed out");
+                        FAILED.lock().unwrap().insert(addr, Instant::now());
+                    }
                 }
+                // Also cancels a connection attempt still pending.
                 let _ = disconnect(&reader_adapter, addr).await;
             }
         });
+
+        // Phones found before a restart show up again right away.
+        for (addr, found) in CHECKED.lock().unwrap().iter() {
+            if let Some(f) = found {
+                announce(&self.sender, *addr, f);
+            }
+        }
 
         let mut last_try: HashMap<Address, Instant> = HashMap::new();
         loop {
@@ -158,8 +170,23 @@ impl BleDiscovery {
                     if !has_nearby {
                         continue;
                     }
+                    if CHECKED.lock().unwrap().contains_key(&addr) {
+                        continue;
+                    }
                     let now = Instant::now();
+                    if FAILED
+                        .lock()
+                        .unwrap()
+                        .get(&addr)
+                        .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60))
+                    {
+                        continue;
+                    }
                     if last_try.get(&addr).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(30)) {
+                        continue;
+                    }
+                    let rssi = device.rssi().await.ok().flatten();
+                    if rssi.is_some_and(|r| r < MIN_RSSI) {
                         continue;
                     }
                     last_try.insert(addr, now);
@@ -172,6 +199,24 @@ impl BleDiscovery {
     }
 }
 
+fn announce(sender: &broadcast::Sender<EndpointInfo>, addr: Address, found: &FoundPhone) {
+    PEERS
+        .lock()
+        .unwrap()
+        .insert(found.endpoint_id.clone(), addr);
+    let _ = sender.send(EndpointInfo {
+        fullname: format!("{BLE_ADDR_PREFIX}{}", found.endpoint_id),
+        id: format!("{BLE_ADDR_PREFIX}{}", found.endpoint_id),
+        name: Some(found.name.clone()),
+        // Packet builds the send address as "ip:port".
+        ip: Some("ble".into()),
+        port: Some(found.endpoint_id.clone()),
+        rtype: Some(found.device_type.clone()),
+        present: Some(true),
+    });
+}
+
+#[derive(Clone)]
 struct FoundPhone {
     endpoint_id: String,
     name: String,
@@ -199,26 +244,38 @@ async fn connect_le(
     addr: Address,
 ) -> Result<bluer::Device, anyhow::Error> {
     let device = adapter.device(addr)?;
+    let started = Instant::now();
     if !device.is_connected().await? {
-        let mut last = None;
-        for _ in 0..3 {
-            match device.connect().await {
-                Ok(()) => {
-                    last = None;
-                    break;
+        // A phone answers within a second or two. Devices that don't (out of
+        // range, or advertising without accepting connections) would block
+        // the next ones: give up quickly.
+        match tokio::time::timeout(Duration::from_secs(6), device.connect()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if e.to_string().contains("in progress") => {
+                // An earlier attempt (before a discovery restart) is still
+                // going: wait for it.
+                let mut connected = false;
+                for _ in 0..60 {
+                    if device.is_connected().await.unwrap_or(false) {
+                        connected = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                Err(e) => {
-                    last = Some(e);
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                if !connected {
+                    return Err(anyhow!("connecting: {e}"));
                 }
             }
-        }
-        if let Some(e) = last {
-            return Err(anyhow!("connecting: {e}"));
+            Ok(Err(e)) => return Err(anyhow!("connecting: {e}")),
+            Err(_) => return Err(anyhow!("no answer to the connection request")),
         }
     }
-    for _ in 0..50 {
+    for _ in 0..100 {
         if device.is_services_resolved().await? {
+            debug!(
+                "BleGatt: {addr} connected and ready in {:.1}s",
+                started.elapsed().as_secs_f32()
+            );
             return Ok(device);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -227,10 +284,8 @@ async fn connect_le(
 }
 
 async fn disconnect(adapter: &bluer::Adapter, addr: Address) -> Result<(), anyhow::Error> {
-    let device = adapter.device(addr)?;
-    if device.is_connected().await? {
-        device.disconnect().await?;
-    }
+    // Also cancels a connection attempt that is still pending.
+    adapter.device(addr)?.disconnect().await?;
     Ok(())
 }
 
