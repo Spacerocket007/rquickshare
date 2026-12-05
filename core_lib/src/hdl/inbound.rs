@@ -13,7 +13,7 @@ use p256::{EncodedPoint, PublicKey};
 use prost::Message;
 use rand::Rng;
 use sha2::{Digest, Sha256, Sha512};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast::{Receiver, Sender};
 
 use super::{InnerState, RqsStream, TransferState};
@@ -51,6 +51,11 @@ pub struct InboundRequest {
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
+    // Length prefix of the next frame, kept across calls to handle(): if a
+    // channel message wins the select! halfway through the prefix, the bytes
+    // already read must not be lost.
+    header: [u8; 4],
+    header_len: usize,
 }
 
 // Written by hand because the connection itself has no Debug output.
@@ -78,13 +83,12 @@ impl InboundRequest {
             },
             sender,
             receiver,
+            header: [0u8; 4],
+            header_len: 0,
         }
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
-        // Buffer for the 4-byte length
-        let mut length_buf = [0u8; 4];
-
         tokio::select! {
             i = self.receiver.recv() => {
                 match i {
@@ -131,10 +135,18 @@ impl InboundRequest {
                     }
                 }
             },
-            h = stream_read_exact(&mut self.socket, &mut length_buf) => {
-                h?;
-
-                self._handle(length_buf).await?
+            // read() is cancel-safe, read_exact() is not.
+            h = self.socket.read(&mut self.header[self.header_len..]) => {
+                let n = h?;
+                if n == 0 {
+                    return Err(anyhow!("connection closed by remote"));
+                }
+                self.header_len += n;
+                if self.header_len == self.header.len() {
+                    self.header_len = 0;
+                    let length_buf = self.header;
+                    self._handle(length_buf).await?
+                }
             }
         }
 
@@ -158,7 +170,14 @@ impl InboundRequest {
         match current_state.state {
             TransferState::Initial => {
                 debug!("Handling State::Initial frame");
-                let frame = location_nearby_connections::OfflineFrame::decode(&*frame_data)?;
+                let frame = location_nearby_connections::OfflineFrame::decode(&*frame_data)
+                    .map_err(|e| {
+                        anyhow!(
+                            "{e} (frame of {} bytes, starts {})",
+                            frame_data.len(),
+                            hex::encode(&frame_data[..frame_data.len().min(32)])
+                        )
+                    })?;
                 let rdi = self.process_connection_request(&frame)?;
                 info!("RemoteDeviceInfo: {:?}", &rdi);
 
