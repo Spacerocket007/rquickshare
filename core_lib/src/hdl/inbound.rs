@@ -56,6 +56,23 @@ pub struct InboundRequest {
     // already read must not be lost.
     header: [u8; 4],
     header_len: usize,
+    // Wi-Fi Direct upgrade in progress (RQS_BWU=host), if any.
+    bwu: Option<Box<BwuHost>>,
+}
+
+/// State of a bandwidth upgrade where the laptop hosts a Wi-Fi Direct group.
+/// The phone connects to `listener`, we read its CLIENT_INTRODUCTION, then both
+/// sides close the old (Bluetooth) channel with LAST_WRITE / SAFE_TO_CLOSE and
+/// we switch `socket` over to the new one. Encryption keys and sequence
+/// numbers carry over unchanged.
+struct BwuHost {
+    group: super::wifi_direct::WifiDirectGroup,
+    listener: Option<tokio::net::TcpListener>,
+    new_socket: Option<tokio::net::TcpStream>,
+    sent_last_write: bool,
+    got_last_write: bool,
+    sent_safe_to_close: bool,
+    got_safe_to_close: bool,
 }
 
 // Written by hand because the connection itself has no Debug output.
@@ -85,10 +102,12 @@ impl InboundRequest {
             receiver,
             header: [0u8; 4],
             header_len: 0,
+            bwu: None,
         }
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
+        let listener = self.bwu.as_ref().and_then(|b| b.listener.as_ref());
         tokio::select! {
             i = self.receiver.recv() => {
                 match i {
@@ -132,6 +151,22 @@ impl InboundRequest {
                     }
                     Err(e) => {
                         error!("inbound: channel error: {}", e);
+                    }
+                }
+            },
+            // The phone joining our Wi-Fi Direct group (RQS_BWU=host).
+            conn = async { listener.unwrap().accept().await }, if listener.is_some() => {
+                match conn {
+                    Ok((stream, addr)) => {
+                        info!("BandwidthUpgrade: phone connected over Wi-Fi Direct from {addr}");
+                        if let Err(e) = self.on_bwu_connection(stream).await {
+                            error!("BandwidthUpgrade: new channel failed, staying on the current one: {e}");
+                            self.bwu = None;
+                        }
+                    }
+                    Err(e) => {
+                        error!("BandwidthUpgrade: accept failed: {e}");
+                        self.bwu = None;
                     }
                 }
             },
@@ -794,6 +829,7 @@ impl InboundRequest {
             }
             location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
                 log_bandwidth_upgrade_negotiation(v1_frame);
+                self.on_bwu_negotiation(v1_frame).await?;
             }
             _ => {
                 error!("Unhandled offline frame encrypted: {:?}", offline);
@@ -1149,8 +1185,15 @@ impl InboundRequest {
         // Like Android and Windows, the receiver asks for the faster medium
         // right after accepting. RQS_BWU=request asks the phone to host Wi-Fi
         // Direct (we would join as a client); for now we only log its answer.
-        if std::env::var("RQS_BWU").is_ok_and(|v| v == "request") {
-            self.send_upgrade_path_request().await?;
+        match std::env::var("RQS_BWU").as_deref() {
+            Ok("request") => self.send_upgrade_path_request().await?,
+            Ok("host") => {
+                if let Err(e) = self.start_bwu_host().await {
+                    warn!("BandwidthUpgrade: staying on the current connection: {e}");
+                    self.bwu = None;
+                }
+            }
+            _ => {}
         }
 
         self.update_state(
@@ -1391,6 +1434,191 @@ impl InboundRequest {
         Ok(())
     }
 
+    /// Hosts a Wi-Fi Direct group and offers it to the phone (UPGRADE_PATH_AVAILABLE).
+    async fn start_bwu_host(&mut self) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+            upgrade_path_info, EventType, UpgradePathInfo,
+        };
+
+        info!("BandwidthUpgrade: starting a Wi-Fi Direct group");
+        let group = super::wifi_direct::WifiDirectGroup::start().await?;
+
+        // Listen on IPv6 (link-local on the group, scope = its interface) and
+        // IPv4 at the same time.
+        // Linux sockets accept IPv4 too unless net.ipv6.bindv6only is set.
+        let socket = tokio::net::TcpSocket::new_v6()?;
+        socket.bind(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::UNSPECIFIED,
+            0,
+            0,
+            0,
+        )))?;
+        let listener = socket.listen(1)?;
+        let port = listener.local_addr()?.port();
+        info!(
+            "BandwidthUpgrade: listening on port {port} (group {}, ifindex {:?})",
+            group.iface,
+            group.ifindex()
+        );
+
+        let frame = location_nearby_connections::OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(location_nearby_connections::V1Frame {
+                r#type: Some(
+                    location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
+                        .into(),
+                ),
+                bandwidth_upgrade_negotiation: Some(
+                    location_nearby_connections::BandwidthUpgradeNegotiationFrame {
+                        event_type: Some(EventType::UpgradePathAvailable.into()),
+                        upgrade_path_info: Some(UpgradePathInfo {
+                            medium: Some(upgrade_path_info::Medium::WifiDirect.into()),
+                            wifi_direct_credentials: Some(
+                                upgrade_path_info::WifiDirectCredentials {
+                                    ssid: Some(group.ssid.clone()),
+                                    password: Some(group.passphrase.clone()),
+                                    port: Some(port as i32),
+                                    frequency: Some(group.frequency),
+                                    ip_v6_address: group.ipv6_link_local.map(|a| a.to_vec()),
+                                    ..Default::default()
+                                },
+                            ),
+                            supports_disabling_encryption: Some(false),
+                            supports_client_introduction_ack: Some(true),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            }),
+        };
+
+        self.bwu = Some(Box::new(BwuHost {
+            group,
+            listener: Some(listener),
+            new_socket: None,
+            sent_last_write: false,
+            got_last_write: false,
+            sent_safe_to_close: false,
+            got_safe_to_close: false,
+        }));
+
+        info!("BandwidthUpgrade: offering Wi-Fi Direct to the phone (UPGRADE_PATH_AVAILABLE)");
+        self.encrypt_and_send(&frame).await
+    }
+
+    /// The phone connected over Wi-Fi Direct: read its CLIENT_INTRODUCTION
+    /// (sent unencrypted on the new channel), acknowledge it, then announce
+    /// LAST_WRITE on the old channel.
+    async fn on_bwu_connection(
+        &mut self,
+        mut stream: tokio::net::TcpStream,
+    ) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+
+        stream.set_nodelay(true)?;
+
+        let mut len = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut len)).await??;
+        let len = u32::from_be_bytes(len) as usize;
+        if len > SANE_FRAME_LENGTH as usize {
+            return Err(anyhow!("introduction frame too large ({len})"));
+        }
+        let mut data = vec![0u8; len];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut data)).await??;
+
+        let frame = OfflineFrame::decode(&*data)?;
+        let bwu = frame
+            .v1
+            .as_ref()
+            .and_then(|v| v.bandwidth_upgrade_negotiation.as_ref())
+            .ok_or_else(|| anyhow!("first frame on the new channel is not a BWU frame"))?;
+        if bwu.event_type() != EventType::ClientIntroduction {
+            return Err(anyhow!("expected CLIENT_INTRODUCTION, got {:?}", bwu.event_type()));
+        }
+        info!(
+            "BandwidthUpgrade: CLIENT_INTRODUCTION {:?}",
+            bwu.client_introduction
+        );
+
+        let ack = bwu_frame(EventType::ClientIntroductionAck);
+        let ack = ack.encode_to_vec();
+        stream.write_all(&(ack.len() as u32).to_be_bytes()).await?;
+        stream.write_all(&ack).await?;
+        stream.flush().await?;
+
+        {
+            let b = self.bwu.as_mut().ok_or_else(|| anyhow!("no upgrade in progress"))?;
+            b.listener = None;
+            b.new_socket = Some(stream);
+            b.sent_last_write = true;
+        }
+        info!("BandwidthUpgrade: sending LAST_WRITE_TO_PRIOR_CHANNEL on the old channel");
+        self.encrypt_and_send(&bwu_frame(EventType::LastWriteToPriorChannel))
+            .await?;
+        self.bwu_progress().await
+    }
+
+    /// LAST_WRITE / SAFE_TO_CLOSE / UPGRADE_FAILURE from the phone.
+    async fn on_bwu_negotiation(
+        &mut self,
+        v1_frame: &location_nearby_connections::V1Frame,
+    ) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+
+        let Some(frame) = v1_frame.bandwidth_upgrade_negotiation.as_ref() else {
+            return Ok(());
+        };
+        let Some(b) = self.bwu.as_mut() else {
+            return Ok(());
+        };
+        match frame.event_type() {
+            EventType::LastWriteToPriorChannel => b.got_last_write = true,
+            EventType::SafeToClosePriorChannel => b.got_safe_to_close = true,
+            EventType::UpgradeFailure => {
+                warn!("BandwidthUpgrade: the phone reported UPGRADE_FAILURE, staying on the current connection");
+                self.bwu = None;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+        self.bwu_progress().await
+    }
+
+    /// Moves the close handshake forward, and switches to the new channel once
+    /// both sides are done with the old one. Frames on the old channel use up
+    /// sequence numbers, so it must be drained before reading the new one.
+    async fn bwu_progress(&mut self) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+
+        let Some(b) = self.bwu.as_mut() else {
+            return Ok(());
+        };
+        if b.sent_last_write && b.got_last_write && !b.sent_safe_to_close {
+            b.sent_safe_to_close = true;
+            info!("BandwidthUpgrade: sending SAFE_TO_CLOSE_PRIOR_CHANNEL");
+            self.encrypt_and_send(&bwu_frame(EventType::SafeToClosePriorChannel))
+                .await?;
+        }
+
+        let Some(b) = self.bwu.as_mut() else {
+            return Ok(());
+        };
+        if b.sent_safe_to_close && b.got_safe_to_close {
+            if let Some(new_socket) = b.new_socket.take() {
+                info!(
+                    "BandwidthUpgrade: switched to Wi-Fi Direct ({}, {} MHz)",
+                    b.group.ssid, b.group.frequency
+                );
+                let old = std::mem::replace(&mut self.socket, Box::new(new_socket));
+                self.header_len = 0;
+                drop(old);
+            }
+        }
+        Ok(())
+    }
+
     async fn encrypt_and_send(&mut self, frame: &OfflineFrame) -> Result<(), anyhow::Error> {
         let d2d_msg = DeviceToDeviceMessage {
             sequence_number: Some(self.get_server_seq_inc().await),
@@ -1623,5 +1851,26 @@ fn log_bandwidth_upgrade_negotiation(v1_frame: &location_nearby_connections::V1F
     }
     if let Some(b) = path.bluetooth_credentials.as_ref() {
         info!("  Bluetooth: {:?}", b);
+    }
+}
+
+/// A bandwidth-upgrade frame with only an event type.
+fn bwu_frame(
+    event: location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType,
+) -> OfflineFrame {
+    OfflineFrame {
+        version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+        v1: Some(location_nearby_connections::V1Frame {
+            r#type: Some(
+                location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation.into(),
+            ),
+            bandwidth_upgrade_negotiation: Some(
+                location_nearby_connections::BandwidthUpgradeNegotiationFrame {
+                    event_type: Some(event.into()),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        }),
     }
 }
