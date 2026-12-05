@@ -1121,6 +1121,11 @@ impl OutboundRequest {
                 Some(i) => i,
                 None => {
                     info!("All files have been transferred");
+                    // "Sent" only means handed to the network: wait for the
+                    // phone to take everything before the link (maybe the
+                    // phone's own Wi-Fi) goes away.
+                    self.disconnection().await?;
+                    self.wait_for_remote_close().await;
                     self.update_state(
                         |e| {
                             e.state = TransferState::Finished;
@@ -1128,9 +1133,7 @@ impl OutboundRequest {
                         true,
                     )
                     .await;
-                    self.disconnection().await?;
-                    // Breaking instead of NotAnError to allow peacefull termination
-                    break;
+                    return Err(anyhow!(crate::errors::AppError::NotAnError));
                 }
             };
 
@@ -1713,6 +1716,33 @@ impl OutboundRequest {
         self.encrypt_and_send(&bwu_frame(EventType::LastWriteToPriorChannel))
             .await?;
         self.bwu_progress().await
+    }
+
+    /// Waits (up to 20 s) for the phone to close the connection, which it
+    /// does once it has read everything, including our DISCONNECTION frame.
+    async fn wait_for_remote_close(&mut self) {
+        let _ = self.socket.flush().await;
+        let started = std::time::Instant::now();
+        let mut buf = vec![0u8; 16 * 1024];
+        let closed = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match self.socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await
+        .is_ok();
+        info!(
+            "The phone {} after {:.1}s",
+            if closed {
+                "closed the connection"
+            } else {
+                "kept the connection open"
+            },
+            started.elapsed().as_secs_f32()
+        );
     }
 
     async fn disconnection(&mut self) -> Result<(), anyhow::Error> {
