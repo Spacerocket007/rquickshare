@@ -278,6 +278,10 @@ impl BleDiscovery {
         }
         // The reader stops by itself after its current attempt.
         drop(reader);
+        // Let go of the phones we kept connected for a quick tap (and any
+        // read still in flight): BlueZ would otherwise keep them connected
+        // after the app closes.
+        let _ = tokio::time::timeout(Duration::from_secs(3), release_all(&adapter)).await;
         Ok(())
     }
 }
@@ -396,6 +400,32 @@ async fn forget_stale(adapter: &bluer::Adapter) {
     }
     if n > 0 {
         debug!("{INNER_NAME}: forgot {n} stale Bluetooth devices");
+    }
+}
+
+/// Disconnects every unpaired device that's connected and not carrying a
+/// transfer: the ones discovery connected to.
+async fn release_all(adapter: &bluer::Adapter) {
+    let Ok(addrs) = adapter.device_addresses().await else {
+        return;
+    };
+    let mut n = 0;
+    for addr in addrs {
+        if IN_USE.lock().unwrap().contains(&addr) {
+            continue;
+        }
+        let Ok(device) = adapter.device(addr) else {
+            continue;
+        };
+        if device.is_paired().await.unwrap_or(true) || !device.is_connected().await.unwrap_or(false) {
+            continue;
+        }
+        if device.disconnect().await.is_ok() {
+            n += 1;
+        }
+    }
+    if n > 0 {
+        info!("{INNER_NAME}: disconnected {n} phone(s) on the way out");
     }
 }
 
