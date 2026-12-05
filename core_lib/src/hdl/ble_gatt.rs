@@ -68,6 +68,10 @@ static IN_USE: Lazy<Mutex<std::collections::HashSet<Address>>> =
 /// Reads in a row that got no answer. A few of them, or no Bluetooth news at
 /// all for a while, mean BlueZ is stuck (usually on a connection attempt left
 /// over from before): discovery then cleans up and starts over.
+/// A send is waiting for the phone's current address (its old one stopped
+/// answering): discovery keeps reading devices even though a send is on.
+static NEED_ADDRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 static FAIL_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How long a phone's connection from discovery is kept open, so tapping it
@@ -120,8 +124,9 @@ impl BleDiscovery {
                 if reader_ctk.is_cancelled() {
                     break;
                 }
-                // Leave the radio to the transfer.
-                if super::sending() {
+                // Leave the radio to the transfer, unless the send is waiting
+                // for discovery to find the phone's new address.
+                if super::sending() && !NEED_ADDRESS.load(std::sync::atomic::Ordering::SeqCst) {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
                 }
@@ -501,7 +506,15 @@ pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
     let started = Instant::now();
     let mut tries: HashMap<Address, u32> = HashMap::new();
     let mut last_err = anyhow!("{endpoint_id} hasn't been seen over Bluetooth LE");
-    while started.elapsed() < Duration::from_secs(30) {
+    // Cleared however this returns.
+    struct Waiting;
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            NEED_ADDRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _waiting = Waiting;
+    while started.elapsed() < Duration::from_secs(40) {
         let next = CHECKED
             .lock()
             .unwrap()
@@ -518,9 +531,12 @@ pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
             .max_by_key(|(_, t)| *t)
             .map(|(a, _)| a);
         let Some(addr) = next else {
+            // No address left to try: let discovery look for the phone.
+            NEED_ADDRESS.store(true, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(300)).await;
             continue;
         };
+        NEED_ADDRESS.store(false, std::sync::atomic::Ordering::SeqCst);
         let n = tries.entry(addr).or_insert(0);
         *n += 1;
         info!("BleSocket: connecting to {endpoint_id} at {addr} (try {n})");
