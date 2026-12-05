@@ -394,6 +394,10 @@ impl OutboundRequest {
                         }
                         .serialize(),
                     ),
+                    // Over Bluetooth LE, tell the phone what our Wi-Fi can do:
+                    // without it the phone assumes 2.4 GHz only and starts its
+                    // network there (a few MB/s instead of tens).
+                    medium_metadata: self.via_ble.then(our_medium_metadata),
                     // What the phone may offer to move the transfer to. With
                     // "Always Use Direct Wi-Fi", not the shared network.
                     mediums: if self.via_ble && !crate::config::announce_on_network() {
@@ -2132,4 +2136,41 @@ async fn connect_and_introduce(
         info!("BandwidthUpgrade: the phone acknowledged the introduction");
     }
     Ok(stream)
+}
+
+/// Channels (MHz) our Wi-Fi can join: 5 GHz without radar checks first,
+/// then 2.4 GHz.
+const CLIENT_CHANNELS: [i32; 20] = [
+    5745, 5765, 5785, 5805, 5825, 5180, 5200, 5220, 5240, 2412, 2417, 2422, 2427, 2432, 2437, 2442,
+    2447, 2452, 2457, 2462,
+];
+
+fn our_medium_metadata() -> location_nearby_connections::MediumMetadata {
+    use location_nearby_connections::{
+        AvailableChannels, MediumMetadata, MediumRole, WifiDirectCliUsableChannels,
+        WifiHotspotStaUsableChannels, medium_metadata::WifiDirectAuthType,
+    };
+    MediumMetadata {
+        supports_5_ghz: Some(true),
+        supports_6_ghz: Some(false),
+        mobile_radio: Some(false),
+        available_channels: Some(AvailableChannels {
+            channels: CLIENT_CHANNELS.to_vec(),
+        }),
+        wifi_direct_cli_usable_channels: Some(WifiDirectCliUsableChannels {
+            channels: CLIENT_CHANNELS.to_vec(),
+        }),
+        wifi_hotspot_sta_usable_channels: Some(WifiHotspotStaUsableChannels {
+            channels: CLIENT_CHANNELS.to_vec(),
+        }),
+        medium_role: Some(MediumRole {
+            support_wifi_direct_group_owner: Some(false),
+            support_wifi_direct_group_client: Some(true),
+            support_wifi_hotspot_host: Some(false),
+            support_wifi_hotspot_client: Some(true),
+            ..Default::default()
+        }),
+        supported_wifi_direct_auth_types: vec![WifiDirectAuthType::WifiDirectWithPassword.into()],
+        ..Default::default()
+    }
 }
