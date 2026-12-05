@@ -27,7 +27,7 @@ use bluer::{AdapterEvent, Address, DiscoveryFilter, DiscoveryTransport};
 use futures::StreamExt;
 use once_cell::sync::Lazy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -62,7 +62,7 @@ static CHECKED: Lazy<Mutex<HashMap<Address, Option<FoundPhone>>>> =
 static FAILED: Lazy<Mutex<HashMap<Address, Instant>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// Too far away to send to anyway, and most likely not the user's phone.
-const MIN_RSSI: i16 = -80;
+const MIN_RSSI: i16 = -75;
 
 /// The address part of a send request for a phone found over BLE.
 pub const BLE_ADDR_PREFIX: &str = "ble:";
@@ -91,15 +91,31 @@ impl BleDiscovery {
         info!("{INNER_NAME}: looking for phones over Bluetooth LE");
 
         // Reads happen one at a time, in their own task, so scanning goes on.
-        let (read_tx, mut read_rx) = mpsc::channel::<Address>(32);
+        // Candidates to read: address -> signal strength. The strongest (most
+        // likely the user's own phone, next to the laptop) goes first.
+        let candidates: std::sync::Arc<Mutex<HashMap<Address, i16>>> = Default::default();
+        let reader_candidates = candidates.clone();
         let reader_adapter = adapter.clone();
         let sender = self.sender.clone();
         let reader_ctk = ctk.clone();
         let reader = tokio::spawn(async move {
             loop {
-                let addr = tokio::select! {
-                    _ = reader_ctk.cancelled() => break,
-                    a = read_rx.recv() => match a { Some(a) => a, None => break },
+                // Finishes the attempt in progress before stopping: dropping
+                // it halfway leaves Bluetooth stuck on a pending connection.
+                if reader_ctk.is_cancelled() {
+                    break;
+                }
+                let next = {
+                    let mut c = reader_candidates.lock().unwrap();
+                    let best = c.iter().max_by_key(|(_, r)| **r).map(|(a, _)| *a);
+                    if let Some(a) = best {
+                        c.remove(&a);
+                    }
+                    best
+                };
+                let Some(addr) = next else {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    continue;
                 };
                 // Connected already: a transfer may be using it.
                 if let Ok(d) = reader_adapter.device(addr) {
@@ -110,7 +126,7 @@ impl BleDiscovery {
                 let started = Instant::now();
                 debug!("{INNER_NAME}: reading {addr}");
                 let result = tokio::time::timeout(
-                    Duration::from_secs(12),
+                    Duration::from_secs(25),
                     read_advertisement(&reader_adapter, addr),
                 )
                 .await;
@@ -190,11 +206,15 @@ impl BleDiscovery {
                         continue;
                     }
                     last_try.insert(addr, now);
-                    let _ = read_tx.try_send(addr);
+                    candidates
+                        .lock()
+                        .unwrap()
+                        .insert(addr, rssi.unwrap_or(MIN_RSSI));
                 }
             }
         }
-        reader.abort();
+        // The reader stops by itself after its current attempt.
+        drop(reader);
         Ok(())
     }
 }
@@ -249,25 +269,24 @@ async fn connect_le(
         // A phone answers within a second or two. Devices that don't (out of
         // range, or advertising without accepting connections) would block
         // the next ones: give up quickly.
-        match tokio::time::timeout(Duration::from_secs(6), device.connect()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) if e.to_string().contains("in progress") => {
-                // An earlier attempt (before a discovery restart) is still
-                // going: wait for it.
-                let mut connected = false;
-                for _ in 0..60 {
-                    if device.is_connected().await.unwrap_or(false) {
-                        connected = true;
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                if !connected {
-                    return Err(anyhow!("connecting: {e}"));
-                }
+        let connect = device.connect();
+        tokio::pin!(connect);
+        let result = tokio::time::timeout(Duration::from_secs(8), &mut connect).await;
+        let failure = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(anyhow!("connecting: {e}")),
+            Err(_) => {
+                // Cancel the attempt and let BlueZ finish it: Bluetooth
+                // handles one pending connection at a time, so one left
+                // behind blocks every later one.
+                let _ = device.disconnect().await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), &mut connect).await;
+                Some(anyhow!("no answer to the connection request"))
             }
-            Ok(Err(e)) => return Err(anyhow!("connecting: {e}")),
-            Err(_) => return Err(anyhow!("no answer to the connection request")),
+        };
+        if let Some(e) = failure {
+            let _ = device.disconnect().await;
+            return Err(e);
         }
     }
     for _ in 0..100 {
