@@ -527,7 +527,17 @@ impl Weave {
             let mut packet = Vec::with_capacity(1 + end - offset);
             packet.push(header);
             packet.extend_from_slice(&msg[offset..end]);
-            self.to.write(&packet).await?;
+            // With a response: the phone has the packet when this returns,
+            // so progress is real and nothing is lost when the link closes.
+            self.to
+                .write_ext(
+                    &packet,
+                    &bluer::gatt::remote::CharacteristicWriteRequest {
+                        op_type: bluer::gatt::WriteOp::Request,
+                        ..Default::default()
+                    },
+                )
+                .await?;
             self.send_counter = (self.send_counter + 1) % 8;
             offset = end;
             if offset >= msg.len() {

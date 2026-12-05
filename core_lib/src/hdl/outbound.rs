@@ -93,7 +93,8 @@ pub struct OutboundRequest {
 
 /// The phone's network, joined, with a connection to the phone on it.
 struct JoinedLink {
-    link: super::phone_link::PhoneLink,
+    // None when the phone is reached over the network we're already on.
+    link: Option<super::phone_link::PhoneLink>,
     stream: tokio::net::TcpStream,
     label: String,
     mhz: i32,
@@ -393,8 +394,16 @@ impl OutboundRequest {
                         }
                         .serialize(),
                     ),
-                    mediums: if self.via_ble {
-                        vec![Medium::WifiHotspot.into(), Medium::WifiLan.into()]
+                    // What the phone may offer to move the transfer to. With
+                    // "Always Use Direct Wi-Fi", not the shared network.
+                    mediums: if self.via_ble && !crate::config::announce_on_network() {
+                        vec![Medium::WifiHotspot.into(), Medium::WifiDirect.into()]
+                    } else if self.via_ble {
+                        vec![
+                            Medium::WifiHotspot.into(),
+                            Medium::WifiDirect.into(),
+                            Medium::WifiLan.into(),
+                        ]
                     } else {
                         vec![Medium::WifiLan.into()]
                     },
@@ -1579,6 +1588,42 @@ impl OutboundRequest {
             info!("BandwidthUpgrade: already moving, ignoring another offer");
             return Ok(());
         }
+        if path.medium() == M::WifiLan {
+            let Some(c) = path.wifi_lan_socket.as_ref() else {
+                return Ok(());
+            };
+            let ip = c.ip_address();
+            if ip.len() != 4 {
+                info!(
+                    "BandwidthUpgrade: the phone offers the local network at an address we can't use"
+                );
+                return Ok(());
+            }
+            let addr = std::net::SocketAddr::from((
+                std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]),
+                c.wifi_port() as u16,
+            ));
+            info!("BandwidthUpgrade: the phone offers the local network at {addr}");
+            self.send_after = None;
+            let endpoint_id = String::from_utf8_lossy(&self.endpoint_id).to_string();
+            let wants_ack = path.supports_client_introduction_ack();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.bwu_join = Some(rx);
+            tokio::spawn(async move {
+                let result = async {
+                    let stream = connect_and_introduce(addr, endpoint_id, wants_ack).await?;
+                    Ok::<JoinedLink, anyhow::Error>(JoinedLink {
+                        link: None,
+                        stream,
+                        label: format!("the local network ({addr})"),
+                        mhz: 0,
+                    })
+                }
+                .await;
+                let _ = tx.send(result);
+            });
+            return Ok(());
+        }
         let (ssid, password, port, gateway, mhz) = match path.medium() {
             M::WifiHotspot => {
                 let Some(c) = path.wifi_hotspot_credentials.as_ref() else {
@@ -1632,72 +1677,9 @@ impl OutboundRequest {
                         .ok_or_else(|| anyhow!("no address for the phone on its network"))?,
                 };
                 let addr = std::net::SocketAddr::from((ip, port as u16));
-                let mut stream = None;
-                for _ in 0..10 {
-                    match tokio::time::timeout(
-                        Duration::from_secs(3),
-                        tokio::net::TcpStream::connect(addr),
-                    )
-                    .await
-                    {
-                        Ok(Ok(s)) => {
-                            stream = Some(s);
-                            break;
-                        }
-                        _ => tokio::time::sleep(Duration::from_millis(500)).await,
-                    }
-                }
-                let mut stream =
-                    stream.ok_or_else(|| anyhow!("couldn't connect to the phone at {addr}"))?;
-                stream.set_nodelay(true)?;
-                info!("BandwidthUpgrade: connected to the phone at {addr}");
-
-                // CLIENT_INTRODUCTION, unencrypted, then its ACK.
-                let intro = location_nearby_connections::OfflineFrame {
-                    version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-                    v1: Some(location_nearby_connections::V1Frame {
-                        r#type: Some(
-                            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
-                                .into(),
-                        ),
-                        bandwidth_upgrade_negotiation: Some(
-                            location_nearby_connections::BandwidthUpgradeNegotiationFrame {
-                                event_type: Some(
-                                    location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType::ClientIntroduction
-                                        .into(),
-                                ),
-                                client_introduction: Some(
-                                    location_nearby_connections::bandwidth_upgrade_negotiation_frame::ClientIntroduction {
-                                        endpoint_id: Some(endpoint_id.clone()),
-                                        supports_disabling_encryption: Some(false),
-                                        last_endpoint_id: Some(endpoint_id),
-                                    },
-                                ),
-                                ..Default::default()
-                            },
-                        ),
-                        ..Default::default()
-                    }),
-                }
-                .encode_to_vec();
-                stream.write_all(&(intro.len() as u32).to_be_bytes()).await?;
-                stream.write_all(&intro).await?;
-                stream.flush().await?;
-                if wants_ack {
-                    let mut len = [0u8; 4];
-                    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut len))
-                        .await??;
-                    let len = u32::from_be_bytes(len) as usize;
-                    if len > SANE_FRAME_LENGTH as usize {
-                        return Err(anyhow!("introduction ack too large ({len})"));
-                    }
-                    let mut data = vec![0u8; len];
-                    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut data))
-                        .await??;
-                    info!("BandwidthUpgrade: the phone acknowledged the introduction");
-                }
+                let stream = connect_and_introduce(addr, endpoint_id, wants_ack).await?;
                 Ok::<JoinedLink, anyhow::Error>(JoinedLink {
-                    link,
+                    link: Some(link),
                     stream,
                     label: format!("the phone's Wi-Fi {ssid} ({mhz} MHz)"),
                     mhz,
@@ -2053,4 +2035,71 @@ impl OutboundRequest {
         // get spammed by new requests. Currently set to 10 micro secs.
         tokio::time::sleep(SANITY_DURATION).await;
     }
+}
+
+/// Connects to the phone on the new link and sends CLIENT_INTRODUCTION
+/// (unencrypted), then reads its ACK if the phone sends one.
+async fn connect_and_introduce(
+    addr: std::net::SocketAddr,
+    endpoint_id: String,
+    wants_ack: bool,
+) -> Result<tokio::net::TcpStream, anyhow::Error> {
+    let mut stream = None;
+    for _ in 0..10 {
+        match tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr))
+            .await
+        {
+            Ok(Ok(s)) => {
+                stream = Some(s);
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
+    let mut stream = stream.ok_or_else(|| anyhow!("couldn't connect to the phone at {addr}"))?;
+    stream.set_nodelay(true)?;
+    info!("BandwidthUpgrade: connected to the phone at {addr}");
+
+    use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+        ClientIntroduction, EventType,
+    };
+    let intro = location_nearby_connections::OfflineFrame {
+        version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+        v1: Some(location_nearby_connections::V1Frame {
+            r#type: Some(
+                location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
+                    .into(),
+            ),
+            bandwidth_upgrade_negotiation: Some(
+                location_nearby_connections::BandwidthUpgradeNegotiationFrame {
+                    event_type: Some(EventType::ClientIntroduction.into()),
+                    client_introduction: Some(ClientIntroduction {
+                        endpoint_id: Some(endpoint_id.clone()),
+                        supports_disabling_encryption: Some(false),
+                        last_endpoint_id: Some(endpoint_id),
+                    }),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        }),
+    }
+    .encode_to_vec();
+    stream
+        .write_all(&(intro.len() as u32).to_be_bytes())
+        .await?;
+    stream.write_all(&intro).await?;
+    stream.flush().await?;
+    if wants_ack {
+        let mut len = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut len)).await??;
+        let len = u32::from_be_bytes(len) as usize;
+        if len > SANE_FRAME_LENGTH as usize {
+            return Err(anyhow!("introduction ack too large ({len})"));
+        }
+        let mut data = vec![0u8; len];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut data)).await??;
+        info!("BandwidthUpgrade: the phone acknowledged the introduction");
+    }
+    Ok(stream)
 }
