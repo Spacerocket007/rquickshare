@@ -61,6 +61,14 @@ static CHECKED: Lazy<Mutex<HashMap<Address, Option<FoundPhone>>>> =
 /// Devices that couldn't be read: address -> when. Retried after a minute.
 static FAILED: Lazy<Mutex<HashMap<Address, Instant>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
+/// Addresses a Weave socket is using right now: discovery leaves them alone.
+static IN_USE: Lazy<Mutex<std::collections::HashSet<Address>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// How long a phone's connection from discovery is kept open, so tapping it
+/// doesn't need a new connection (its address changes every few seconds).
+const KEEP_CONNECTED: Duration = Duration::from_secs(45);
+
 /// Too far away to send to anyway, and most likely not the user's phone.
 const MIN_RSSI: i16 = -75;
 
@@ -143,7 +151,19 @@ impl BleDiscovery {
                         } else {
                             debug!("{INNER_NAME}: {addr} isn't a Quick Share device");
                         }
+                        let is_phone = found.is_some();
                         CHECKED.lock().unwrap().insert(addr, found);
+                        if is_phone {
+                            // Keep the connection for a quick tap, then let go.
+                            let adapter = reader_adapter.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(KEEP_CONNECTED).await;
+                                if !IN_USE.lock().unwrap().contains(&addr) {
+                                    let _ = disconnect(&adapter, addr).await;
+                                }
+                            });
+                            continue;
+                        }
                     }
                     Ok(Err(e)) => {
                         debug!("{INNER_NAME}: reading {addr}: {e}");
@@ -373,41 +393,48 @@ const CMD_ERROR: u8 = 2;
 /// written to it reaches the phone's Nearby stack, what the phone sends comes
 /// out of it.
 pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
-    // The phone's address rotates: try the newest one first, then older ones.
-    let mut addrs: Vec<(Address, Instant)> = CHECKED
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|(a, f)| {
-            f.as_ref()
-                .filter(|f| f.endpoint_id == endpoint_id)
-                .map(|f| (*a, f.found_at))
-        })
-        .collect();
-    addrs.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
-    if addrs.is_empty() {
-        return Err(anyhow!("{endpoint_id} hasn't been seen over Bluetooth LE"));
-    }
-
     let session = bluer::Session::new().await?;
     let adapter = session.default_adapter().await?;
-    let mut last_err = anyhow!("no address to try");
-    // A connection that discovery is just closing, or services that aren't
-    // all listed yet, fail the first try: retry once.
-    for attempt in 0..2 {
-        for (addr, _) in &addrs {
-            info!(
-                "BleSocket: connecting to {endpoint_id} at {addr} (try {})",
-                attempt + 1
-            );
-            match open_socket(&adapter, *addr).await {
-                Ok(stream) => return Ok(stream),
-                Err(e) => {
-                    info!("BleSocket: {addr}: {e}");
-                    let _ = disconnect(&adapter, *addr).await;
-                    last_err = e;
-                    tokio::time::sleep(Duration::from_millis(700)).await;
+    // The phone's address changes every few seconds. Try the newest one
+    // (usually still connected from discovery); when it fails, wait for
+    // discovery to see the phone at a new address.
+    let started = Instant::now();
+    let mut tries: HashMap<Address, u32> = HashMap::new();
+    let mut last_err = anyhow!("{endpoint_id} hasn't been seen over Bluetooth LE");
+    while started.elapsed() < Duration::from_secs(30) {
+        let next = CHECKED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(a, f)| {
+                f.as_ref()
+                    .filter(|f| f.endpoint_id == endpoint_id)
+                    .filter(|f| f.found_at.elapsed() < Duration::from_secs(90))
+                    .map(|f| (*a, f.found_at))
+            })
+            // Each address gets two tries: the first can hit discovery's
+            // connection just as it closes.
+            .filter(|(a, _)| tries.get(a).copied().unwrap_or(0) < 2)
+            .max_by_key(|(_, t)| *t)
+            .map(|(a, _)| a);
+        let Some(addr) = next else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            continue;
+        };
+        let n = tries.entry(addr).or_insert(0);
+        *n += 1;
+        info!("BleSocket: connecting to {endpoint_id} at {addr} (try {n})");
+        match open_socket(&adapter, addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                info!("BleSocket: {addr}: {e}");
+                // Gone for good: don't try it again.
+                if e.to_string().contains("not present") || e.to_string().contains("no answer") {
+                    tries.insert(addr, 2);
                 }
+                let _ = disconnect(&adapter, addr).await;
+                last_err = e;
+                tokio::time::sleep(Duration::from_millis(300)).await;
             }
         }
     }
@@ -434,6 +461,7 @@ async fn open_socket(
         .map(|(_, c)| c.clone())
         .ok_or_else(|| anyhow!("the phone has no Weave notify characteristic"))?;
 
+    IN_USE.lock().unwrap().insert(addr);
     let (ours, theirs) = tokio::io::duplex(1 << 16);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), anyhow::Error>>();
     // Everything that touches the characteristics lives in this task: the
@@ -459,6 +487,7 @@ async fn open_socket(
                 }
             }
         }
+        IN_USE.lock().unwrap().remove(&addr);
         let _ = device.disconnect().await;
     });
     ready_rx
