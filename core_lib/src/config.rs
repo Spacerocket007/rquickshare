@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static OFFLINE_TRANSFERS: AtomicBool = AtomicBool::new(false);
 static KEEP_WIFI: AtomicBool = AtomicBool::new(false);
+static PREFER_DIRECT: AtomicBool = AtomicBool::new(false);
 
 /// Transfers without a shared network: accept phones over Bluetooth, then
 /// move the transfer to a Wi-Fi hotspot run by this computer.
@@ -40,4 +41,15 @@ pub(crate) fn upgrade_mode() -> Option<String> {
 
 pub(crate) fn keep_wifi() -> bool {
     env_is("RQS_HOTSPOT_KEEP_WIFI", "1") || KEEP_WIFI.load(Ordering::Relaxed)
+}
+
+/// Don't announce this device on the local network, so phones always reach it
+/// over Bluetooth and then the direct hotspot (one wireless hop instead of two
+/// through the router). Applies when the service is started again.
+pub fn set_prefer_direct(enabled: bool) {
+    PREFER_DIRECT.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn announce_on_network() -> bool {
+    !(PREFER_DIRECT.load(Ordering::Relaxed) && bluetooth_enabled())
 }

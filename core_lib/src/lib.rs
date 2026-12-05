@@ -25,7 +25,7 @@ use crate::manager::TcpServer;
 pub mod channel;
 pub mod errors;
 mod config;
-pub use config::set_offline_transfers;
+pub use config::{set_offline_transfers, set_prefer_direct};
 pub mod hdl;
 pub mod manager;
 pub mod utils;
@@ -183,16 +183,21 @@ impl RQS {
             });
         }
 
-        // Start MDnsServer in own "task"
-        let mut mdns = MDnsServer::new(
-            endpoint_id[..4].try_into()?,
-            binded_addr.port(),
-            self.ble_sender.subscribe(),
-            self.visibility_sender.clone(),
-            self.visibility_receiver.clone(),
-        )?;
-        let ctk = ctoken.clone();
-        tracker.spawn(async move { mdns.run(ctk).await });
+        // Start MDnsServer in own "task", unless phones should come over
+        // Bluetooth and the direct hotspot instead of the local network.
+        if config::announce_on_network() {
+            let mut mdns = MDnsServer::new(
+                endpoint_id[..4].try_into()?,
+                binded_addr.port(),
+                self.ble_sender.subscribe(),
+                self.visibility_sender.clone(),
+                self.visibility_receiver.clone(),
+            )?;
+            let ctk = ctoken.clone();
+            tracker.spawn(async move { mdns.run(ctk).await });
+        } else {
+            info!("MDnsServer: not announcing on the local network (direct Wi-Fi preferred)");
+        }
 
         tracker.close();
 
