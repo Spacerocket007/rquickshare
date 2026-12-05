@@ -24,6 +24,7 @@ pub use bluetooth::*;
 mod inbound;
 pub use inbound::*;
 mod hotspot;
+mod phone_link;
 mod wifi_direct;
 
 /// A connection the receiver can read from and write to:

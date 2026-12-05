@@ -81,6 +81,22 @@ pub struct OutboundRequest {
     // The phone accepted while the move to the hotspot was still going on:
     // send once it's done (or given up).
     pending_send: bool,
+    // Over Bluetooth LE, wait this long after the phone accepts for its offer
+    // of a fast link before sending over Bluetooth.
+    send_after: Option<tokio::time::Instant>,
+    // Joining the network the phone offered, in the background.
+    bwu_join: Option<tokio::sync::oneshot::Receiver<Result<JoinedLink, anyhow::Error>>>,
+    // LAST_WRITE / SAFE_TO_CLOSE that came while the join was finishing.
+    early_last_write: bool,
+    early_safe_to_close: bool,
+}
+
+/// The phone's network, joined, with a connection to the phone on it.
+struct JoinedLink {
+    link: super::phone_link::PhoneLink,
+    stream: tokio::net::TcpStream,
+    label: String,
+    mhz: i32,
 }
 
 // Written by hand because the connection itself has no Debug output.
@@ -166,16 +182,41 @@ impl OutboundRequest {
             bwu: None,
             bwu_attempted: false,
             pending_send: false,
+            send_after: None,
+            bwu_join: None,
+            early_last_write: false,
+            early_safe_to_close: false,
         }
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
         let listener = self.bwu.as_ref().and_then(|b| b.listener.as_ref());
         let join_deadline = self.bwu.as_ref().map(|b| b.join_deadline);
+        let send_after = self.send_after;
+        let has_join = self.bwu_join.is_some();
+        let join = self.bwu_join.as_mut();
         tokio::select! {
             _ = async { tokio::time::sleep_until(join_deadline.unwrap()).await }, if listener.is_some() => {
                 warn!("BandwidthUpgrade: the phone didn't join the hotspot, staying on Bluetooth");
                 self.bwu = None;
+            },
+            joined = async move { join.unwrap().await }, if has_join => {
+                self.bwu_join = None;
+                match joined {
+                    Ok(Ok(j)) => self.on_joined(j).await?,
+                    Ok(Err(e)) => {
+                        warn!("BandwidthUpgrade: couldn't join the phone's network, staying on Bluetooth: {e}");
+                        self.encrypt_and_send(&bwu_frame(
+                            location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType::UpgradeFailure,
+                        ))
+                        .await?;
+                    }
+                    Err(_) => warn!("BandwidthUpgrade: the join task ended"),
+                }
+            },
+            _ = async move { tokio::time::sleep_until(send_after.unwrap()).await }, if send_after.is_some() => {
+                info!("BandwidthUpgrade: the phone offered no faster link, sending over Bluetooth");
+                self.send_after = None;
             },
             conn = async { listener.unwrap().accept().await }, if listener.is_some() => {
                 match conn {
@@ -237,7 +278,7 @@ impl OutboundRequest {
 
         // The phone accepted during the move to the hotspot: send now that
         // it's over.
-        if self.pending_send && !self.bwu_busy() {
+        if self.pending_send && !self.bwu_busy() && self.send_after.is_none() {
             self.pending_send = false;
             self.send_accepted().await?;
         }
@@ -250,10 +291,12 @@ impl OutboundRequest {
         self.bwu
             .as_ref()
             .is_some_and(|b| b.listener.is_some() || b.new_socket.is_some())
+            || self.bwu_join.is_some()
     }
 
     /// Over Bluetooth LE, start the hotspot as soon as the phone has the
     /// introduction: the phone joins while its user reads the request.
+    #[allow(dead_code)]
     async fn start_upgrade(&mut self) -> Result<(), anyhow::Error> {
         if self.bwu_attempted || !self.via_ble {
             return Ok(());
@@ -709,7 +752,6 @@ impl OutboundRequest {
                     true,
                 )
                 .await;
-                self.start_upgrade().await?;
             }
             TransferState::SentIntroduction => {
                 debug!("Processing State::SentIntroduction");
@@ -917,8 +959,16 @@ impl OutboundRequest {
                 )
                 .await;
                 if self.bwu_busy() {
-                    info!("Waiting for the phone to finish moving to the hotspot");
+                    info!("Waiting for the move to the phone's Wi-Fi to finish");
                     self.pending_send = true;
+                } else if self.via_ble
+                    && self.bwu.is_none()
+                    && matches!(self.payload, OutboundPayload::Files(_))
+                {
+                    // The phone offers its fast link around now: give it a
+                    // moment rather than starting over Bluetooth.
+                    self.pending_send = true;
+                    self.send_after = Some(tokio::time::Instant::now() + Duration::from_secs(6));
                 } else {
                     self.send_accepted().await?;
                 }
@@ -1253,6 +1303,7 @@ impl OutboundRequest {
     /// Starts a Wi-Fi link the phone can join (RQS_BWU=hotspot: a hotspot
     /// run by NetworkManager; RQS_BWU=host: a Wi-Fi Direct group) and offers
     /// it with UPGRADE_PATH_AVAILABLE.
+    #[allow(dead_code)]
     async fn start_bwu_host(&mut self, hotspot: bool) -> Result<(), anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
             EventType, UpgradePathInfo, upgrade_path_info,
@@ -1417,6 +1468,17 @@ impl OutboundRequest {
         let Some(frame) = v1_frame.bandwidth_upgrade_negotiation.as_ref() else {
             return Ok(());
         };
+        if frame.event_type() == EventType::UpgradePathAvailable {
+            return self.on_phone_offer(frame);
+        }
+        if self.bwu.is_none() && self.bwu_join.is_some() {
+            match frame.event_type() {
+                EventType::LastWriteToPriorChannel => self.early_last_write = true,
+                EventType::SafeToClosePriorChannel => self.early_safe_to_close = true,
+                _ => {}
+            }
+            return Ok(());
+        }
         let Some(b) = self.bwu.as_mut() else {
             return Ok(());
         };
@@ -1500,6 +1562,175 @@ impl OutboundRequest {
             }
         }
         Ok(())
+    }
+
+    /// The phone (receiving, so hosting the fast link) offers its network:
+    /// join it in the background.
+    fn on_phone_offer(
+        &mut self,
+        frame: &location_nearby_connections::BandwidthUpgradeNegotiationFrame,
+    ) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium as M;
+
+        let Some(path) = frame.upgrade_path_info.as_ref() else {
+            return Ok(());
+        };
+        if self.bwu.is_some() || self.bwu_join.is_some() {
+            info!("BandwidthUpgrade: already moving, ignoring another offer");
+            return Ok(());
+        }
+        let (ssid, password, port, gateway, mhz) = match path.medium() {
+            M::WifiHotspot => {
+                let Some(c) = path.wifi_hotspot_credentials.as_ref() else {
+                    return Ok(());
+                };
+                (
+                    c.ssid().to_string(),
+                    c.password().to_string(),
+                    c.port(),
+                    c.gateway().to_string(),
+                    c.frequency(),
+                )
+            }
+            // A Wi-Fi Direct group owner also takes plain Wi-Fi clients.
+            M::WifiDirect => {
+                let Some(c) = path.wifi_direct_credentials.as_ref() else {
+                    return Ok(());
+                };
+                (
+                    c.ssid().to_string(),
+                    c.password().to_string(),
+                    c.port(),
+                    c.gateway().to_string(),
+                    c.frequency(),
+                )
+            }
+            other => {
+                info!("BandwidthUpgrade: the phone offers {other:?}, which we can't join");
+                return Ok(());
+            }
+        };
+        info!(
+            "BandwidthUpgrade: the phone offers {:?} {ssid} ({mhz} MHz, port {port}, gateway {gateway})",
+            path.medium()
+        );
+        // An offer came: no need to wait for one any more.
+        self.send_after = None;
+
+        let endpoint_id = String::from_utf8_lossy(&self.endpoint_id).to_string();
+        let wants_ack = path.supports_client_introduction_ack();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.bwu_join = Some(rx);
+        tokio::spawn(async move {
+            let result = async {
+                let link = super::phone_link::PhoneLink::join(&ssid, &password).await?;
+                let ip: std::net::Ipv4Addr = match gateway.parse() {
+                    Ok(ip) if ip != std::net::Ipv4Addr::UNSPECIFIED => ip,
+                    _ => link
+                        .gateway()
+                        .await
+                        .ok_or_else(|| anyhow!("no address for the phone on its network"))?,
+                };
+                let addr = std::net::SocketAddr::from((ip, port as u16));
+                let mut stream = None;
+                for _ in 0..10 {
+                    match tokio::time::timeout(
+                        Duration::from_secs(3),
+                        tokio::net::TcpStream::connect(addr),
+                    )
+                    .await
+                    {
+                        Ok(Ok(s)) => {
+                            stream = Some(s);
+                            break;
+                        }
+                        _ => tokio::time::sleep(Duration::from_millis(500)).await,
+                    }
+                }
+                let mut stream =
+                    stream.ok_or_else(|| anyhow!("couldn't connect to the phone at {addr}"))?;
+                stream.set_nodelay(true)?;
+                info!("BandwidthUpgrade: connected to the phone at {addr}");
+
+                // CLIENT_INTRODUCTION, unencrypted, then its ACK.
+                let intro = location_nearby_connections::OfflineFrame {
+                    version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                    v1: Some(location_nearby_connections::V1Frame {
+                        r#type: Some(
+                            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
+                                .into(),
+                        ),
+                        bandwidth_upgrade_negotiation: Some(
+                            location_nearby_connections::BandwidthUpgradeNegotiationFrame {
+                                event_type: Some(
+                                    location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType::ClientIntroduction
+                                        .into(),
+                                ),
+                                client_introduction: Some(
+                                    location_nearby_connections::bandwidth_upgrade_negotiation_frame::ClientIntroduction {
+                                        endpoint_id: Some(endpoint_id.clone()),
+                                        supports_disabling_encryption: Some(false),
+                                        last_endpoint_id: Some(endpoint_id),
+                                    },
+                                ),
+                                ..Default::default()
+                            },
+                        ),
+                        ..Default::default()
+                    }),
+                }
+                .encode_to_vec();
+                stream.write_all(&(intro.len() as u32).to_be_bytes()).await?;
+                stream.write_all(&intro).await?;
+                stream.flush().await?;
+                if wants_ack {
+                    let mut len = [0u8; 4];
+                    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut len))
+                        .await??;
+                    let len = u32::from_be_bytes(len) as usize;
+                    if len > SANE_FRAME_LENGTH as usize {
+                        return Err(anyhow!("introduction ack too large ({len})"));
+                    }
+                    let mut data = vec![0u8; len];
+                    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut data))
+                        .await??;
+                    info!("BandwidthUpgrade: the phone acknowledged the introduction");
+                }
+                Ok::<JoinedLink, anyhow::Error>(JoinedLink {
+                    link,
+                    stream,
+                    label: format!("the phone's Wi-Fi {ssid} ({mhz} MHz)"),
+                    mhz,
+                })
+            }
+            .await;
+            let _ = tx.send(result);
+        });
+        Ok(())
+    }
+
+    /// Joined the phone's network: close the Bluetooth channel the same way
+    /// as when the phone joins ours.
+    async fn on_joined(&mut self, j: JoinedLink) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+
+        self.bwu = Some(Box::new(BwuHost {
+            _link: Box::new(j.link),
+            label: j.label,
+            mhz: j.mhz,
+            listener: None,
+            join_deadline: tokio::time::Instant::now(),
+            new_socket: Some(j.stream),
+            sent_last_write: true,
+            got_last_write: std::mem::take(&mut self.early_last_write),
+            sent_safe_to_close: false,
+            got_safe_to_close: std::mem::take(&mut self.early_safe_to_close),
+            pending: Vec::new(),
+        }));
+        info!("BandwidthUpgrade: sending LAST_WRITE_TO_PRIOR_CHANNEL on the old channel");
+        self.encrypt_and_send(&bwu_frame(EventType::LastWriteToPriorChannel))
+            .await?;
+        self.bwu_progress().await
     }
 
     async fn disconnection(&mut self) -> Result<(), anyhow::Error> {

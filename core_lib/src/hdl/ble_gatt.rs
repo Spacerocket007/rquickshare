@@ -160,10 +160,16 @@ impl BleDiscovery {
         });
 
         // Phones found before a restart show up again right away.
-        for (addr, found) in CHECKED.lock().unwrap().iter() {
-            if let Some(f) = found {
-                announce(&self.sender, *addr, f);
-            }
+        // Oldest first, so the newest address of each phone wins.
+        let mut found: Vec<(Address, FoundPhone)> = CHECKED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(a, f)| f.clone().map(|f| (*a, f)))
+            .collect();
+        found.sort_by_key(|(_, f)| f.found_at);
+        for (addr, f) in &found {
+            announce(&self.sender, *addr, f);
         }
 
         let mut last_try: HashMap<Address, Instant> = HashMap::new();
@@ -241,6 +247,7 @@ struct FoundPhone {
     endpoint_id: String,
     name: String,
     device_type: DeviceType,
+    found_at: Instant,
 }
 
 async fn find_characteristic(
@@ -346,6 +353,7 @@ fn parse_gatt_advertisement(b: &[u8]) -> Option<FoundPhone> {
     let info = data.get(9..9 + info_len)?;
     let (device_type, name) = parse_endpoint_info(info).ok()?;
     Some(FoundPhone {
+        found_at: Instant::now(),
         endpoint_id,
         name,
         device_type,
@@ -365,17 +373,52 @@ const CMD_ERROR: u8 = 2;
 /// written to it reaches the phone's Nearby stack, what the phone sends comes
 /// out of it.
 pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
-    let addr = PEERS
+    // The phone's address rotates: try the newest one first, then older ones.
+    let mut addrs: Vec<(Address, Instant)> = CHECKED
         .lock()
         .unwrap()
-        .get(endpoint_id)
-        .copied()
-        .ok_or_else(|| anyhow!("{endpoint_id} hasn't been seen over Bluetooth LE"))?;
-    info!("BleSocket: connecting to {endpoint_id} at {addr}");
+        .iter()
+        .filter_map(|(a, f)| {
+            f.as_ref()
+                .filter(|f| f.endpoint_id == endpoint_id)
+                .map(|f| (*a, f.found_at))
+        })
+        .collect();
+    addrs.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+    if addrs.is_empty() {
+        return Err(anyhow!("{endpoint_id} hasn't been seen over Bluetooth LE"));
+    }
 
     let session = bluer::Session::new().await?;
     let adapter = session.default_adapter().await?;
-    let device = connect_le(&adapter, addr).await?;
+    let mut last_err = anyhow!("no address to try");
+    // A connection that discovery is just closing, or services that aren't
+    // all listed yet, fail the first try: retry once.
+    for attempt in 0..2 {
+        for (addr, _) in &addrs {
+            info!(
+                "BleSocket: connecting to {endpoint_id} at {addr} (try {})",
+                attempt + 1
+            );
+            match open_socket(&adapter, *addr).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    info!("BleSocket: {addr}: {e}");
+                    let _ = disconnect(&adapter, *addr).await;
+                    last_err = e;
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn open_socket(
+    adapter: &bluer::Adapter,
+    addr: Address,
+) -> Result<DuplexStream, anyhow::Error> {
+    let device = connect_le(adapter, addr).await?;
     let chars = find_characteristic(&device, |u| {
         u == WEAVE_TO_PERIPHERAL || u == WEAVE_FROM_PERIPHERAL
     })
@@ -392,28 +435,36 @@ pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
         .ok_or_else(|| anyhow!("the phone has no Weave notify characteristic"))?;
 
     let (ours, theirs) = tokio::io::duplex(1 << 16);
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), anyhow::Error>>();
     // Everything that touches the characteristics lives in this task: the
     // notification stream borrows `from`.
     tokio::spawn(async move {
-        let result = async {
+        let mut ready_tx = Some(ready_tx);
+        let result: Result<(), anyhow::Error> = async {
             let notifications = from.notify().await?;
             futures::pin_mut!(notifications);
             let weave = open_weave(to, &mut notifications).await?;
-            let _ = ready_tx.send(Ok(()));
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Ok(()));
+            }
             pump(weave, &mut notifications, ours).await
         }
         .await;
         match result {
             Ok(()) => info!("BleSocket: closed"),
-            Err(e) => info!("BleSocket: closed: {e}"),
+            Err(e) => {
+                info!("BleSocket: closed: {e}");
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(e));
+                }
+            }
         }
         let _ = device.disconnect().await;
     });
     ready_rx
         .await
-        .map_err(|_| anyhow!("the Bluetooth LE connection failed"))?
-        .map(|()| theirs)
+        .map_err(|_| anyhow!("the Bluetooth LE connection failed"))??;
+    Ok(theirs)
 }
 
 /// Weave handshake and the Nearby introduction message.
