@@ -54,7 +54,8 @@ impl Hotspot {
         let iface = field("iface").ok_or_else(|| anyhow!("helper output: {out}"))?;
         let frequency = field("freq").and_then(|f| f.parse().ok()).unwrap_or(-1);
         let gateway = field("gateway").ok_or_else(|| anyhow!("helper output: {out}"))?;
-        info!("Hotspot: {ssid} up on {iface}, {frequency} MHz, gateway {gateway}");
+        let width = field("width").unwrap_or_else(|| "?".into());
+        info!("Hotspot: {ssid} up on {iface}, {frequency} MHz, {width} MHz wide, gateway {gateway}");
         Ok(Self {
             iface,
             ssid,
