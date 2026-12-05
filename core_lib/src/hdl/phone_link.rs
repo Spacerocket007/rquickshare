@@ -13,11 +13,26 @@ use anyhow::anyhow;
 
 use super::wifi_direct::{host_command, run, wireless_iface};
 
-/// NetworkManager connection name, so it never clashes with the user's own.
-const CONNECTION_NAME: &str = "Packet phone link";
+/// NetworkManager connection names start with this, so they never clash
+/// with the user's own. Each join gets its own (with the phone's network
+/// name), so a join left over from a cancelled transfer can't remove the
+/// profile the next transfer is using.
+const CONNECTION_PREFIX: &str = "Packet phone link";
 
 pub(super) struct PhoneLink {
     pub iface: String,
+    name: String,
+}
+
+/// Removes every profile an earlier join left behind (a crash, or a join
+/// still running for a transfer that was cancelled).
+async fn delete_old_profiles() {
+    let Ok(out) = run(&["nmcli", "-t", "-f", "NAME", "connection", "show"]).await else {
+        return;
+    };
+    for name in out.lines().filter(|l| l.starts_with(CONNECTION_PREFIX)) {
+        let _ = run(&["nmcli", "connection", "delete", "id", name]).await;
+    }
 }
 
 impl PhoneLink {
@@ -25,8 +40,10 @@ impl PhoneLink {
         let iface = wireless_iface().ok_or_else(|| anyhow!("no Wi-Fi adapter"))?;
         info!("PhoneLink: joining {ssid} ({mhz} MHz) on {iface}");
 
-        // A connection left behind by an earlier run would have old details.
-        let _ = run(&["nmcli", "connection", "delete", "id", CONNECTION_NAME]).await;
+        // Connections left behind earlier would have old details, and a
+        // leftover join would fight this one for the Wi-Fi.
+        delete_old_profiles().await;
+        let name = format!("{CONNECTION_PREFIX} {ssid}");
 
         // The phone's network was created a moment ago and our Wi-Fi hasn't
         // seen it in a scan yet. A profile for a hidden network with the
@@ -40,7 +57,7 @@ impl PhoneLink {
             "ifname",
             &iface,
             "con-name",
-            CONNECTION_NAME,
+            &name,
             "ssid",
             ssid,
             "wifi-sec.key-mgmt",
@@ -72,6 +89,7 @@ impl PhoneLink {
 
         let link = PhoneLink {
             iface: iface.clone(),
+            name: name.clone(),
         };
         let mut last_err = anyhow!("not tried");
         // The phone may need a few seconds to start its network.
@@ -83,7 +101,7 @@ impl PhoneLink {
                 "connection",
                 "up",
                 "id",
-                CONNECTION_NAME,
+                &name,
             ])
             .await
             {
@@ -138,7 +156,7 @@ fn default_gateway(iface: &str) -> Option<std::net::Ipv4Addr> {
 impl Drop for PhoneLink {
     fn drop(&mut self) {
         info!("PhoneLink: leaving the phone's network");
-        let _ = host_command(&["nmcli", "connection", "delete", "id", CONNECTION_NAME]).output();
+        let _ = host_command(&["nmcli", "connection", "delete", "id", &self.name]).output();
         // Back to the usual network right away, without waiting for it.
         let _ = host_command(&["nmcli", "--wait", "0", "device", "connect", &self.iface]).output();
     }
