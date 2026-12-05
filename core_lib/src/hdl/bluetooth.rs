@@ -14,6 +14,7 @@ use anyhow::anyhow;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bluer::adv::{Advertisement, SecondaryChannel, Type as AdvType};
+use bluer::agent::{Agent, ReqError};
 use bluer::rfcomm::{Profile, Role};
 use futures::StreamExt;
 use tokio::sync::broadcast::Sender;
@@ -140,6 +141,39 @@ impl BluetoothServer {
             ..Default::default()
         };
         let requests = session.register_profile(profile).await?;
+
+        // Android connects with an "insecure" RFCOMM socket: the link is
+        // encrypted through Just Works pairing without bonding. BlueZ asks the
+        // desktop's agent to authorize that, which nobody answers, so the phone
+        // gives up. While we run, act as the default agent: allow Just Works
+        // pairing and allow only our own service. Dropping the handle hands
+        // pairing back to the desktop's agent.
+        let mut agent = Agent::default();
+        agent.request_default = true;
+        agent.request_authorization = Some(Box::new(|req| {
+            Box::pin(async move {
+                info!("{INNER_NAME}: allowing Just Works pairing (no bonding) from {}", req.device);
+                Ok(())
+            })
+        }));
+        agent.authorize_service = Some(Box::new(|req| {
+            Box::pin(async move {
+                if req.service == SERVICE_UUID {
+                    info!("{INNER_NAME}: allowing {} to use Quick Share", req.device);
+                    Ok(())
+                } else {
+                    warn!("{INNER_NAME}: refusing {} access to service {}", req.device, req.service);
+                    Err(ReqError::Rejected)
+                }
+            })
+        }));
+        let _agent = match session.register_agent(agent).await {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                error!("{INNER_NAME}: couldn't register pairing agent: {e}");
+                None
+            }
+        };
         // Dropping the handle unregisters the profile, so it lives until we return.
         let mut requests = std::pin::pin!(requests);
 
