@@ -62,6 +62,8 @@ pub struct InboundRequest {
     last_progress: Option<std::time::Instant>,
     // Came in over Bluetooth (and may move to a hotspot).
     pub(crate) via_bluetooth: bool,
+    // The move to a faster link was already started (or tried).
+    bwu_attempted: bool,
 }
 
 /// State of a bandwidth upgrade where the laptop hosts a Wi-Fi Direct group.
@@ -82,6 +84,9 @@ struct BwuHost {
     got_last_write: bool,
     sent_safe_to_close: bool,
     got_safe_to_close: bool,
+    // Frames to send once on the new link: after LAST_WRITE nothing else may
+    // go over the old one.
+    pending: Vec<OfflineFrame>,
 }
 
 // Written by hand because the connection itself has no Debug output.
@@ -114,6 +119,7 @@ impl InboundRequest {
             bwu: None,
             last_progress: None,
             via_bluetooth: false,
+            bwu_attempted: false,
         }
     }
 
@@ -1065,6 +1071,9 @@ impl InboundRequest {
                 true,
             )
             .await;
+            // Bring up the fast link while the user reads the PIN and decides:
+            // the phone joins it in the meantime.
+            self.start_upgrade().await?;
         } else if introduction.text_metadata.len() == 1 {
             trace!("process_introduction: handling text_metadata");
             let meta = introduction.text_metadata.first().unwrap();
@@ -1207,22 +1216,8 @@ impl InboundRequest {
 
         self.send_encrypted_frame(&frame).await?;
 
-        // Like Android and Windows, the receiver asks for the faster medium
-        // right after accepting. RQS_BWU=request asks the phone to host Wi-Fi
-        // Direct (we would join as a client); for now we only log its answer.
-        // Only a Bluetooth connection needs a faster link; one that came in
-        // over the local network is already on Wi-Fi.
-        let mode = if self.via_bluetooth { crate::config::upgrade_mode() } else { None };
-        match mode.as_deref() {
-            Some("request") => self.send_upgrade_path_request().await?,
-            Some(mode @ ("host" | "hotspot")) => {
-                if let Err(e) = self.start_bwu_host(mode == "hotspot").await {
-                    warn!("BandwidthUpgrade: staying on the current connection: {e}");
-                    self.bwu = None;
-                }
-            }
-            _ => {}
-        }
+        // Normally already started while the user was deciding.
+        self.start_upgrade().await?;
 
         self.update_state(
             |e| {
@@ -1462,6 +1457,27 @@ impl InboundRequest {
         Ok(())
     }
 
+    /// Moves a Bluetooth connection to a faster link, once. Only a Bluetooth
+    /// connection needs one: one that came in over the local network is
+    /// already on Wi-Fi.
+    async fn start_upgrade(&mut self) -> Result<(), anyhow::Error> {
+        if self.bwu_attempted || !self.via_bluetooth {
+            return Ok(());
+        }
+        self.bwu_attempted = true;
+        match crate::config::upgrade_mode().as_deref() {
+            Some("request") => self.send_upgrade_path_request().await?,
+            Some(mode @ ("host" | "hotspot")) => {
+                if let Err(e) = self.start_bwu_host(mode == "hotspot").await {
+                    warn!("BandwidthUpgrade: staying on the current connection: {e}");
+                    self.bwu = None;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Starts a Wi-Fi link the phone can join (RQS_BWU=hotspot: a hotspot
     /// run by NetworkManager; RQS_BWU=host: a Wi-Fi Direct group) and offers
     /// it with UPGRADE_PATH_AVAILABLE.
@@ -1551,6 +1567,7 @@ impl InboundRequest {
             got_last_write: false,
             sent_safe_to_close: false,
             got_safe_to_close: false,
+            pending: Vec::new(),
         }));
 
         info!("BandwidthUpgrade: offering it to the phone (UPGRADE_PATH_AVAILABLE)");
@@ -1687,12 +1704,29 @@ impl InboundRequest {
                 self.header_len = 0;
                 let _ = old.shutdown().await;
                 drop(old);
+                let pending = self
+                    .bwu
+                    .as_mut()
+                    .map(|b| std::mem::take(&mut b.pending))
+                    .unwrap_or_default();
+                for frame in pending {
+                    self.encrypt_and_send(&frame).await?;
+                }
             }
         }
         Ok(())
     }
 
     async fn encrypt_and_send(&mut self, frame: &OfflineFrame) -> Result<(), anyhow::Error> {
+        let is_bwu = frame.v1.as_ref().is_some_and(|v| {
+            v.r#type() == location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
+        });
+        if let Some(b) = self.bwu.as_mut() {
+            if b.sent_last_write && b.new_socket.is_some() && !is_bwu {
+                b.pending.push(frame.clone());
+                return Ok(());
+            }
+        }
         let d2d_msg = DeviceToDeviceMessage {
             sequence_number: Some(self.get_server_seq_inc().await),
             message: Some(frame.encode_to_vec()),
