@@ -167,6 +167,17 @@ impl BluetoothServer {
                 }
             })
         }));
+        // Anything that needs a code (numeric comparison, passkey, PIN) would
+        // create a lasting pairing: refuse it, but log it so we can see it.
+        agent.request_confirmation = Some(Box::new(|req| {
+            Box::pin(async move {
+                warn!(
+                    "{INNER_NAME}: refusing code pairing (confirm {:06}) from {}",
+                    req.passkey, req.device
+                );
+                Err(ReqError::Rejected)
+            })
+        }));
         let _agent = match session.register_agent(agent).await {
             Ok(handle) => Some(handle),
             Err(e) => {

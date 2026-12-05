@@ -902,10 +902,15 @@ impl InboundRequest {
         &mut self,
         v1_frame: &sharing_nearby::V1Frame,
     ) -> Result<(), anyhow::Error> {
-        let introduction = v1_frame
-            .introduction
-            .as_ref()
-            .ok_or_else(|| anyhow!("Missing required fields"))?;
+        // The phone can send other frames first (e.g. certificate info);
+        // skip them and keep waiting for the introduction.
+        let Some(introduction) = v1_frame.introduction.as_ref() else {
+            info!(
+                "Waiting for the introduction, skipping a {:?} frame",
+                v1_frame.r#type()
+            );
+            return Ok(());
+        };
 
         // No need to inform the channel here, we'll do it anyway with files info
         self.update_state(
