@@ -26,6 +26,7 @@ pub mod channel;
 pub mod errors;
 mod config;
 pub use config::{set_offline_transfers, set_prefer_direct};
+pub use hdl::info::TransferLink;
 pub mod hdl;
 pub mod manager;
 pub mod utils;

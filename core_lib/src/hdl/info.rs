@@ -65,4 +65,24 @@ pub struct TransferMetadata {
 
     pub total_bytes: u64,
     pub ack_bytes: u64,
+    /// What the connection is doing, for a Bluetooth transfer moving to
+    /// direct Wi-Fi. None for one that came in over the local network.
+    pub link: Option<TransferLink>,
+}
+
+/// Where a transfer's connection stands, so the UI can say why it waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferLink {
+    /// On Bluetooth, with no faster link offered.
+    Bluetooth,
+    /// Starting the direct Wi-Fi hotspot.
+    PreparingWifi,
+    /// The hotspot is up, waiting for the phone to join it.
+    WaitingForPhone,
+    /// The phone joined, closing the Bluetooth channel.
+    SwitchingToWifi,
+    /// Moved to direct Wi-Fi on this frequency (MHz).
+    DirectWifi { mhz: i32 },
+    /// Direct Wi-Fi didn't work, staying on Bluetooth (slow).
+    WifiFailed,
 }

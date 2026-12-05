@@ -1,4 +1,6 @@
 use std::fs::File;
+
+use crate::hdl::info::TransferLink;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -75,6 +77,7 @@ struct BwuHost {
     // Kept alive for the rest of the transfer; dropping it stops the link.
     _link: Box<dyn Send + Sync>,
     label: String,
+    mhz: i32,
     listener: Option<tokio::net::TcpListener>,
     // Give up on the phone joining after this (Wi-Fi off on the phone, out
     // of range...), so a paused Wi-Fi connection comes back.
@@ -130,6 +133,7 @@ impl InboundRequest {
             _ = async { tokio::time::sleep_until(join_deadline.unwrap()).await }, if listener.is_some() => {
                 warn!("BandwidthUpgrade: the phone didn't join the hotspot, staying on Bluetooth");
                 self.bwu = None;
+                self.set_link(TransferLink::WifiFailed).await;
             },
             i = self.receiver.recv() => {
                 match i {
@@ -181,14 +185,17 @@ impl InboundRequest {
                 match conn {
                     Ok((stream, addr)) => {
                         info!("BandwidthUpgrade: phone connected over Wi-Fi from {addr}");
+                        self.set_link(TransferLink::SwitchingToWifi).await;
                         if let Err(e) = self.on_bwu_connection(stream).await {
                             error!("BandwidthUpgrade: new channel failed, staying on the current one: {e}");
                             self.bwu = None;
+                            self.set_link(TransferLink::WifiFailed).await;
                         }
                     }
                     Err(e) => {
                         error!("BandwidthUpgrade: accept failed: {e}");
                         self.bwu = None;
+                        self.set_link(TransferLink::WifiFailed).await;
                     }
                 }
             },
@@ -1061,6 +1068,7 @@ impl InboundRequest {
                 pin_code: self.state.pin_code.clone(),
                 total_bytes,
                 ack_bytes: Default::default(),
+                link: None,
             };
 
             info!("Asking for user consent: {:?}", metadata);
@@ -1089,6 +1097,7 @@ impl InboundRequest {
                         payload: Default::default(),
                         total_bytes: Default::default(),
                         ack_bytes: Default::default(),
+                        link: None,
                     };
 
                     info!("Asking for user consent: {:?}", metadata);
@@ -1113,6 +1122,7 @@ impl InboundRequest {
                         payload: Default::default(),
                         total_bytes: Default::default(),
                         ack_bytes: Default::default(),
+                        link: None,
                     };
 
                     info!("Asking for user consent: {:?}", metadata);
@@ -1146,6 +1156,7 @@ impl InboundRequest {
                 payload: Default::default(),
                 total_bytes: Default::default(),
                 ack_bytes: Default::default(),
+                link: None,
             };
 
             self.update_state(
@@ -1471,9 +1482,10 @@ impl InboundRequest {
                 if let Err(e) = self.start_bwu_host(mode == "hotspot").await {
                     warn!("BandwidthUpgrade: staying on the current connection: {e}");
                     self.bwu = None;
+                    self.set_link(TransferLink::WifiFailed).await;
                 }
             }
-            _ => {}
+            _ => self.set_link(TransferLink::Bluetooth).await,
         }
         Ok(())
     }
@@ -1498,9 +1510,12 @@ impl InboundRequest {
         let listener = socket.listen(1)?;
         let port = listener.local_addr()?.port();
 
+        let mut mhz = 0;
         let (link, label, info): (Box<dyn Send + Sync>, String, UpgradePathInfo) = if hotspot {
             info!("BandwidthUpgrade: starting a hotspot");
+            self.set_link(TransferLink::PreparingWifi).await;
             let h = super::hotspot::Hotspot::start().await?;
+            mhz = h.frequency;
             let info = UpgradePathInfo {
                 medium: Some(upgrade_path_info::Medium::WifiHotspot.into()),
                 wifi_hotspot_credentials: Some(upgrade_path_info::WifiHotspotCredentials {
@@ -1560,6 +1575,7 @@ impl InboundRequest {
         self.bwu = Some(Box::new(BwuHost {
             _link: link,
             label,
+            mhz,
             listener: Some(listener),
             join_deadline: tokio::time::Instant::now() + Duration::from_secs(20),
             new_socket: None,
@@ -1571,6 +1587,7 @@ impl InboundRequest {
         }));
 
         info!("BandwidthUpgrade: offering it to the phone (UPGRADE_PATH_AVAILABLE)");
+        self.set_link(TransferLink::WaitingForPhone).await;
         self.encrypt_and_send(&frame).await
     }
 
@@ -1645,6 +1662,7 @@ impl InboundRequest {
             EventType::UpgradeFailure => {
                 warn!("BandwidthUpgrade: the phone reported UPGRADE_FAILURE, staying on the current connection");
                 self.bwu = None;
+                self.set_link(TransferLink::WifiFailed).await;
                 return Ok(());
             }
             _ => return Ok(()),
@@ -1700,6 +1718,7 @@ impl InboundRequest {
                 let _ = tokio::time::timeout(Duration::from_secs(2), self.socket.read(&mut buf)).await;
 
                 info!("BandwidthUpgrade: switched to {}", b_label(&self.bwu));
+                let mhz = self.bwu.as_ref().map_or(0, |b| b.mhz);
                 let mut old = std::mem::replace(&mut self.socket, Box::new(new_socket));
                 self.header_len = 0;
                 let _ = old.shutdown().await;
@@ -1712,9 +1731,25 @@ impl InboundRequest {
                 for frame in pending {
                     self.encrypt_and_send(&frame).await?;
                 }
+                self.set_link(TransferLink::DirectWifi { mhz }).await;
             }
         }
         Ok(())
+    }
+
+    /// Records where the connection stands. The UI hears about it once the
+    /// transfer is accepted (before that it shows the consent request).
+    async fn set_link(&mut self, link: TransferLink) {
+        let inform = self.state.state == TransferState::ReceivingFiles;
+        self.update_state(
+            |e| {
+                if let Some(t) = e.transfer_metadata.as_mut() {
+                    t.link = Some(link);
+                }
+            },
+            inform,
+        )
+        .await;
     }
 
     async fn encrypt_and_send(&mut self, frame: &OfflineFrame) -> Result<(), anyhow::Error> {
