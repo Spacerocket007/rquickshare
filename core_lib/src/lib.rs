@@ -166,6 +166,21 @@ impl RQS {
             }
         }
 
+        // Experimental: also accept connections over Bluetooth (RQS_BLUETOOTH=1).
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        if std::env::var("RQS_BLUETOOTH").is_ok_and(|v| v == "1") {
+            let bt = hdl::BluetoothServer::new(
+                endpoint_id[..4].try_into()?,
+                self.message_sender.clone(),
+            );
+            let ctk = ctoken.clone();
+            tracker.spawn(async move {
+                if let Err(e) = bt.run(ctk).await {
+                    error!("BluetoothServer: {e}");
+                }
+            });
+        }
+
         // Start MDnsServer in own "task"
         let mut mdns = MDnsServer::new(
             endpoint_id[..4].try_into()?,

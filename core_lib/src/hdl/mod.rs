@@ -15,8 +15,17 @@ pub use ble::*;
 mod blea;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use blea::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod bluetooth;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use bluetooth::*;
 mod inbound;
 pub use inbound::*;
+
+/// A connection the receiver can read from and write to:
+/// a TCP socket (Wi-Fi) or an RFCOMM stream (Bluetooth).
+pub trait RqsStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> RqsStream for T {}
 pub mod info;
 mod mdns_discovery;
 pub use mdns_discovery::*;

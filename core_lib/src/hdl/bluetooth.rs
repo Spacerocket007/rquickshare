@@ -1,0 +1,186 @@
+//! Experimental: accept Quick Share connections over Bluetooth Classic (RFCOMM).
+//!
+//! Turned on with RQS_BLUETOOTH=1. This is the first half of Quick Share
+//! without a shared Wi-Fi network: the phone finds the laptop and connects over
+//! Bluetooth, and can then offer to switch to Wi-Fi Direct.
+//!
+//! Like Android, it gives the Bluetooth adapter a Nearby-formatted name while
+//! running and makes it discoverable. Both are restored when the service stops.
+
+use anyhow::anyhow;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bluer::rfcomm::{Profile, Role};
+use futures::StreamExt;
+use tokio::sync::broadcast::Sender;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::DEVICE_NAME;
+use crate::channel::{self, ChannelMessage, MessageClient, TransferKind};
+use crate::errors::AppError;
+use crate::hdl::{InboundRequest, TransferState};
+use crate::utils::{DeviceType, gen_mdns_endpoint_info};
+
+const INNER_NAME: &str = "BluetoothServer";
+
+/// UUID.nameUUIDFromBytes("NearbySharing"): the RFCOMM service Quick Share connects to.
+const SERVICE_UUID: Uuid = Uuid::from_u128(0xa82efa21_ae5c_3dde_9bbc_f16da7b16c5a);
+
+/// First 3 bytes of SHA-256("NearbySharing"), as in the mDNS service name.
+const SERVICE_ID_HASH: [u8; 3] = [0xFC, 0x9F, 0x5E];
+
+/// Longest endpoint info Nearby Connections accepts in a Bluetooth name.
+const MAX_ENDPOINT_INFO_LENGTH: usize = 131;
+
+/// Builds the Bluetooth device name in the Nearby Connections layout
+/// (google/nearby, connections/implementation/bluetooth_device_name.cc):
+/// version+PCP, endpoint id, service id hash, WebRTC state, 6 reserved bytes,
+/// endpoint info length, endpoint info. Encoded as URL-safe base64, no padding.
+pub fn gen_bluetooth_name(endpoint_id: [u8; 4], endpoint_info: &[u8]) -> String {
+    let info = &endpoint_info[..endpoint_info.len().min(MAX_ENDPOINT_INFO_LENGTH)];
+
+    let mut name = Vec::with_capacity(16 + info.len());
+    name.push(0x23); // version 1 (upper 3 bits), P2P_POINT_TO_POINT (lower 5 bits)
+    name.extend_from_slice(&endpoint_id);
+    name.extend_from_slice(&SERVICE_ID_HASH);
+    name.push(0x00); // WebRTC: not connectable
+    name.extend_from_slice(&[0u8; 6]); // reserved
+    name.push(info.len() as u8);
+    name.extend_from_slice(info);
+
+    URL_SAFE_NO_PAD.encode(&name)
+}
+
+pub struct BluetoothServer {
+    endpoint_id: [u8; 4],
+    sender: Sender<ChannelMessage>,
+}
+
+impl BluetoothServer {
+    pub fn new(endpoint_id: [u8; 4], sender: Sender<ChannelMessage>) -> Self {
+        Self {
+            endpoint_id,
+            sender,
+        }
+    }
+
+    pub async fn run(&self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
+        let session = bluer::Session::new().await?;
+        let adapter = session.default_adapter().await?;
+        adapter.set_powered(true).await?;
+
+        // Remember the adapter's settings, to put them back when we stop.
+        let old_alias = adapter.alias().await?;
+        let old_discoverable = adapter.is_discoverable().await?;
+        let old_timeout = adapter.discoverable_timeout().await?;
+
+        let device_name = DEVICE_NAME.read().unwrap().clone();
+        let endpoint_info =
+            URL_SAFE_NO_PAD.decode(gen_mdns_endpoint_info(DeviceType::Laptop as u8, &device_name))?;
+        let bt_name = gen_bluetooth_name(self.endpoint_id, &endpoint_info);
+
+        let profile = Profile {
+            uuid: SERVICE_UUID,
+            name: Some("NearbySharing".to_string()),
+            role: Some(Role::Server),
+            // Android connects with an insecure RFCOMM socket: no pairing.
+            require_authentication: Some(false),
+            require_authorization: Some(false),
+            ..Default::default()
+        };
+        let requests = session.register_profile(profile).await?;
+        // Dropping the handle unregisters the profile, so it lives until we return.
+        let mut requests = std::pin::pin!(requests);
+
+        info!(
+            "{INNER_NAME}: Bluetooth name was {old_alias:?}. If it doesn't come back, run: bluetoothctl system-alias \"{old_alias}\""
+        );
+        adapter.set_alias(bt_name.clone()).await?;
+        adapter.set_discoverable_timeout(0).await?;
+        adapter.set_discoverable(true).await?;
+        info!(
+            "{INNER_NAME}: listening for RFCOMM {SERVICE_UUID} on {} as {bt_name}",
+            adapter.address().await?
+        );
+
+        let result = loop {
+            tokio::select! {
+                _ = ctk.cancelled() => {
+                    info!("{INNER_NAME}: tracker cancelled, stopping");
+                    break Ok(());
+                }
+                request = requests.next() => {
+                    let Some(request) = request else {
+                        break Err(anyhow!("BlueZ closed the RFCOMM profile"));
+                    };
+                    let addr = request.device();
+                    info!("{INNER_NAME}: connection request from {addr}");
+                    match request.accept() {
+                        Ok(stream) => {
+                            info!("{INNER_NAME}: accepted {addr}");
+                            tokio::spawn(handle_client(stream, addr.to_string(), self.sender.clone()));
+                        }
+                        Err(e) => error!("{INNER_NAME}: couldn't accept {addr}: {e}"),
+                    }
+                }
+            }
+        };
+
+        // Put the adapter back the way it was.
+        for (what, r) in [
+            ("discoverable", adapter.set_discoverable(old_discoverable).await),
+            ("discoverable timeout", adapter.set_discoverable_timeout(old_timeout).await),
+            ("name", adapter.set_alias(old_alias).await),
+        ] {
+            if let Err(e) = r {
+                warn!("{INNER_NAME}: couldn't restore Bluetooth {what}: {e}");
+            }
+        }
+        result
+    }
+}
+
+/// Runs one Bluetooth connection through the same code as Wi-Fi connections.
+async fn handle_client(stream: bluer::rfcomm::Stream, id: String, sender: Sender<ChannelMessage>) {
+    let mut ir = InboundRequest::new(stream, id.clone(), sender.clone());
+
+    loop {
+        if let Err(e) = ir.handle().await {
+            if let Some(AppError::NotAnError) = e.downcast_ref() {
+                break;
+            }
+            if ir.state.state != TransferState::Initial && ir.state.state != TransferState::Finished {
+                let _ = sender.send(ChannelMessage {
+                    id: id.clone(),
+                    msg: channel::Message::Client(MessageClient {
+                        kind: TransferKind::Inbound,
+                        state: Some(TransferState::Disconnected),
+                        metadata: Default::default(),
+                    }),
+                });
+            }
+            error!("{INNER_NAME}: error while handling {id}: {e} ({:?})", ir.state.state);
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_layout() {
+        let info = [0x06u8, 1, 2, 3];
+        let name = gen_bluetooth_name(*b"0M3S", &info);
+        let bytes = URL_SAFE_NO_PAD.decode(name).unwrap();
+        assert_eq!(bytes[0], 0x23);
+        assert_eq!(&bytes[1..5], b"0M3S");
+        assert_eq!(&bytes[5..8], &SERVICE_ID_HASH);
+        assert_eq!(bytes[8], 0);
+        assert_eq!(&bytes[9..15], &[0u8; 6]);
+        assert_eq!(bytes[15], 4);
+        assert_eq!(&bytes[16..], &info);
+    }
+}
