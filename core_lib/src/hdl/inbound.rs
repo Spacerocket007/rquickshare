@@ -74,6 +74,9 @@ struct BwuHost {
     _link: Box<dyn Send + Sync>,
     label: String,
     listener: Option<tokio::net::TcpListener>,
+    // Give up on the phone joining after this (Wi-Fi off on the phone, out
+    // of range...), so a paused Wi-Fi connection comes back.
+    join_deadline: tokio::time::Instant,
     new_socket: Option<tokio::net::TcpStream>,
     sent_last_write: bool,
     got_last_write: bool,
@@ -116,7 +119,12 @@ impl InboundRequest {
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
         let listener = self.bwu.as_ref().and_then(|b| b.listener.as_ref());
+        let join_deadline = self.bwu.as_ref().map(|b| b.join_deadline);
         tokio::select! {
+            _ = async { tokio::time::sleep_until(join_deadline.unwrap()).await }, if listener.is_some() => {
+                warn!("BandwidthUpgrade: the phone didn't join the hotspot, staying on Bluetooth");
+                self.bwu = None;
+            },
             i = self.receiver.recv() => {
                 match i {
                     Ok(channel_msg) => {
@@ -1537,6 +1545,7 @@ impl InboundRequest {
             _link: link,
             label,
             listener: Some(listener),
+            join_deadline: tokio::time::Instant::now() + Duration::from_secs(20),
             new_socket: None,
             sent_last_write: false,
             got_last_write: false,
