@@ -7,7 +7,30 @@ use crate::securegcm::ukey2_client_init::CipherCommitment;
 use crate::sharing_nearby::wifi_credentials_metadata::SecurityType;
 use crate::utils::RemoteDeviceInfo;
 
-#[cfg(feature = "experimental")]
+/// Number of sends in progress. While one runs, the "nearby device is sharing"
+/// beacon and the Bluetooth phone scan pause: the phone shows a notification
+/// for the beacon, and the scan competes with the transfer for the radio.
+pub static SENDS_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub struct SendGuard;
+
+impl SendGuard {
+    pub fn new() -> Self {
+        SENDS_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SendGuard
+    }
+}
+
+impl Drop for SendGuard {
+    fn drop(&mut self) {
+        SENDS_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub fn sending() -> bool {
+    SENDS_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
 mod ble;
 #[cfg(feature = "experimental")]
 pub use ble::*;

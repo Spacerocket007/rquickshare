@@ -36,11 +36,26 @@ impl BleAdvertiser {
         );
 
         let service_uuid = Uuid::from_u16(0xFE2C);
-        let handle = self
-            .adapter
-            .advertise(self.get_advertisement(service_uuid, SERVICE_DATA))
-            .await?;
-        ctk.cancelled().await;
+        let mut handle = None;
+        loop {
+            // Paused during a send: the phone would keep showing a
+            // "device nearby is sharing" notification next to the transfer.
+            let want = !super::sending();
+            if want && handle.is_none() {
+                handle = Some(
+                    self.adapter
+                        .advertise(self.get_advertisement(service_uuid, SERVICE_DATA))
+                        .await?,
+                );
+            } else if !want && handle.is_some() {
+                info!("{INNER_NAME}: paused while sending");
+                handle = None;
+            }
+            tokio::select! {
+                _ = ctk.cancelled() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+            }
+        }
         info!("{INNER_NAME}: tracker cancelled, returning");
         drop(handle);
 

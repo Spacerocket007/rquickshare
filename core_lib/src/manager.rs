@@ -121,6 +121,7 @@ impl TcpServer {
     /// To be called inside a separate task if we want to handle concurrency
     pub async fn connect(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
         debug!("{INNER_NAME}: Connecting to: {}", si.addr);
+        let _sending = crate::hdl::SendGuard::new();
         // A phone found over Bluetooth LE: "ble:<endpoint ID>".
         #[cfg(all(feature = "experimental", target_os = "linux"))]
         let ble_endpoint = si

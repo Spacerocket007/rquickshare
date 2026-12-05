@@ -113,6 +113,11 @@ impl BleDiscovery {
                 if reader_ctk.is_cancelled() {
                     break;
                 }
+                // Leave the radio to the transfer.
+                if super::sending() {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
                 let next = {
                     let mut c = reader_candidates.lock().unwrap();
                     let best = c.iter().max_by_key(|(_, r)| **r).map(|(a, _)| *a);
