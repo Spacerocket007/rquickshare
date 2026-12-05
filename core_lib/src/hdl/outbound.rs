@@ -6,6 +6,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::anyhow;
+
+use crate::hdl::info::TransferLink;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use libaes::{AES_256_KEY_LEN, Cipher};
@@ -218,6 +220,7 @@ impl OutboundRequest {
                     Ok(Ok(j)) => self.on_joined(j).await?,
                     Ok(Err(e)) => {
                         warn!("BandwidthUpgrade: couldn't join the phone's network, staying on Bluetooth: {e}");
+                        self.set_link(TransferLink::WifiFailed).await;
                         self.encrypt_and_send(&bwu_frame(
                             location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType::UpgradeFailure,
                         ))
@@ -229,6 +232,7 @@ impl OutboundRequest {
             _ = async move { tokio::time::sleep_until(send_after.unwrap()).await }, if send_after.is_some() => {
                 info!("BandwidthUpgrade: the phone offered no faster link, sending over Bluetooth");
                 self.send_after = None;
+                self.set_link(TransferLink::Bluetooth).await;
             },
             conn = async { listener.unwrap().accept().await }, if listener.is_some() => {
                 match conn {
@@ -1008,6 +1012,7 @@ impl OutboundRequest {
                     self.prime_chunk = Some(4096);
                     self.send_accepted().await?;
                     self.prime_chunk = None;
+                    self.set_link(TransferLink::PreparingWifi).await;
                     self.pending_send = true;
                     self.send_after = Some(tokio::time::Instant::now() + Duration::from_secs(6));
                 } else {
@@ -1522,7 +1527,11 @@ impl OutboundRequest {
             return Ok(());
         };
         if frame.event_type() == EventType::UpgradePathAvailable {
-            return self.on_phone_offer(frame);
+            let r = self.on_phone_offer(frame);
+            if self.bwu_join.is_some() {
+                self.set_link(TransferLink::SwitchingToWifi).await;
+            }
+            return r;
         }
         if self.bwu.is_none() && self.bwu_join.is_some() {
             match frame.event_type() {
@@ -1599,6 +1608,8 @@ impl OutboundRequest {
                     tokio::time::timeout(Duration::from_secs(2), self.socket.read(&mut buf)).await;
 
                 info!("BandwidthUpgrade: switched to {}", b_label(&self.bwu));
+                let mhz = self.bwu.as_ref().map_or(0, |b| b.mhz);
+                self.set_link(TransferLink::DirectWifi { mhz }).await;
 
                 let mut old = std::mem::replace(&mut self.socket, Box::new(new_socket));
                 self.header_len = 0;
@@ -2155,6 +2166,20 @@ impl OutboundRequest {
         .await;
 
         self.state.client_seq
+    }
+
+    /// Tells the UI what the connection is doing, so a send that waits for
+    /// the fast link doesn't look stuck.
+    async fn set_link(&mut self, link: TransferLink) {
+        self.update_state(
+            |e| {
+                if let Some(t) = e.transfer_metadata.as_mut() {
+                    t.link = Some(link);
+                }
+            },
+            true,
+        )
+        .await;
     }
 
     async fn update_state<F>(&mut self, f: F, inform: bool)
