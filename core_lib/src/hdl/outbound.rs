@@ -77,6 +77,10 @@ pub struct OutboundRequest {
     // The phone dropped the extra encryption layer on the fast link (it's
     // already WPA-encrypted): frames there go as plain OfflineFrames.
     phone_plain: bool,
+    // Send just this much of the file now: over Bluetooth, while the phone
+    // sets up its Wi-Fi, so it leaves its "waiting for sender" state (Samsung
+    // shows that as a second "wants to share" prompt).
+    prime_chunk: Option<usize>,
     plain_frames: bool,
     // Connected over Bluetooth LE: the files move to our hotspot.
     via_ble: bool,
@@ -184,6 +188,7 @@ impl OutboundRequest {
             header: [0; 4],
             header_len: 0,
             phone_plain: false,
+            prime_chunk: None,
             plain_frames: false,
             via_ble,
             bwu: None,
@@ -1000,6 +1005,9 @@ impl OutboundRequest {
                 {
                     // The phone offers its fast link around now: give it a
                     // moment rather than starting over Bluetooth.
+                    self.prime_chunk = Some(4096);
+                    self.send_accepted().await?;
+                    self.prime_chunk = None;
                     self.pending_send = true;
                     self.send_after = Some(tokio::time::Instant::now() + Duration::from_secs(6));
                 } else {
@@ -1228,7 +1236,7 @@ impl OutboundRequest {
                         break;
                     }
 
-                    let mut buffer = vec![0u8; 512 * 1024];
+                    let mut buffer = vec![0u8; self.prime_chunk.unwrap_or(512 * 1024)];
                     let bytes_read = curr_state.file.as_ref().unwrap().read(&mut buffer)?;
 
                     (
@@ -1333,6 +1341,11 @@ impl OutboundRequest {
 
                     self.encrypt_and_send(&wrapper).await?;
                     break;
+                }
+
+                if self.prime_chunk.take().is_some() {
+                    info!("Sent the first {bytes_read} bytes; the rest follows on the fast link");
+                    return Ok(());
                 }
             }
         }
