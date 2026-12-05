@@ -4,12 +4,16 @@
 //! without a shared Wi-Fi network: the phone finds the laptop and connects over
 //! Bluetooth, and can then offer to switch to Wi-Fi Direct.
 //!
-//! Like Android, it gives the Bluetooth adapter a Nearby-formatted name while
-//! running and makes it discoverable. Both are restored when the service stops.
+//! The phone finds the laptop through a BLE advertisement (service data under
+//! 0xFEF3) that carries the laptop's Bluetooth MAC address, then connects over
+//! Bluetooth Classic RFCOMM. Like Android, it also gives the adapter a
+//! Nearby-formatted name and makes it discoverable, for phones that search by
+//! name. Both are restored when the service stops.
 
 use anyhow::anyhow;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bluer::adv::{Advertisement, SecondaryChannel, Type as AdvType};
 use bluer::rfcomm::{Profile, Role};
 use futures::StreamExt;
 use tokio::sync::broadcast::Sender;
@@ -26,6 +30,10 @@ const INNER_NAME: &str = "BluetoothServer";
 
 /// UUID.nameUUIDFromBytes("NearbySharing"): the RFCOMM service Quick Share connects to.
 const SERVICE_UUID: Uuid = Uuid::from_u128(0xa82efa21_ae5c_3dde_9bbc_f16da7b16c5a);
+
+/// 0000fef3-0000-1000-8000-00805f9b34fb: the BLE service data UUID Nearby
+/// Connections scans for (kCopresenceServiceUuid).
+const COPRESENCE_UUID: Uuid = Uuid::from_u128(0x0000fef3_0000_1000_8000_00805f9b34fb);
 
 /// First 3 bytes of SHA-256("NearbySharing"), as in the mDNS service name.
 const SERVICE_ID_HASH: [u8; 3] = [0xFC, 0x9F, 0x5E];
@@ -50,6 +58,42 @@ pub fn gen_bluetooth_name(endpoint_id: [u8; 4], endpoint_info: &[u8]) -> String 
     name.extend_from_slice(info);
 
     URL_SAFE_NO_PAD.encode(&name)
+}
+
+/// Builds the BLE service data for a regular (not "fast") Nearby advertisement.
+///
+/// Inner part, connections/implementation/ble_advertisement.cc:
+/// version+PCP, service id hash, endpoint id, endpoint info length, endpoint
+/// info, Bluetooth MAC, UWB address length (0), extra field (WebRTC: no).
+///
+/// Outer part, connections/implementation/mediums/ble/ble_advertisement.cc:
+/// version 2 + socket version 2 (not fast), service id hash, inner length as a
+/// big-endian u32, inner part, 2-byte device token.
+pub fn gen_ble_advertisement(
+    endpoint_id: [u8; 4],
+    endpoint_info: &[u8],
+    bt_mac: [u8; 6],
+    device_token: [u8; 2],
+) -> Vec<u8> {
+    let info = &endpoint_info[..endpoint_info.len().min(MAX_ENDPOINT_INFO_LENGTH)];
+
+    let mut inner = Vec::with_capacity(17 + info.len());
+    inner.push(0x23); // version 1, P2P_POINT_TO_POINT
+    inner.extend_from_slice(&SERVICE_ID_HASH);
+    inner.extend_from_slice(&endpoint_id);
+    inner.push(info.len() as u8);
+    inner.extend_from_slice(info);
+    inner.extend_from_slice(&bt_mac);
+    inner.push(0x00); // UWB address length
+    inner.push(0x00); // extra field: WebRTC not connectable
+
+    let mut outer = Vec::with_capacity(10 + inner.len());
+    outer.push((2 << 5) | (2 << 2)); // version 2, socket version 2, not fast
+    outer.extend_from_slice(&SERVICE_ID_HASH);
+    outer.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+    outer.extend_from_slice(&inner);
+    outer.extend_from_slice(&device_token);
+    outer
 }
 
 pub struct BluetoothServer {
@@ -103,6 +147,33 @@ impl BluetoothServer {
             "{INNER_NAME}: listening for RFCOMM {SERVICE_UUID} on {} as {bt_name}",
             adapter.address().await?
         );
+
+        // BLE advertisement, so the phone can find us without Wi-Fi. It's too
+        // big for a legacy advertisement, so it goes out as an extended one.
+        // Dropping the handle stops it, so it lives until we return.
+        let mac = adapter.address().await?;
+        let adv_data = gen_ble_advertisement(self.endpoint_id, &endpoint_info, mac.0, rand::random());
+        let adv = Advertisement {
+            advertisement_type: AdvType::Peripheral,
+            service_data: [(COPRESENCE_UUID, adv_data.clone())].into(),
+            discoverable: Some(true),
+            secondary_channel: Some(SecondaryChannel::OneM),
+            ..Default::default()
+        };
+        let _adv_handle = match adapter.advertise(adv).await {
+            Ok(handle) => {
+                info!(
+                    "{INNER_NAME}: BLE advertising {} bytes under {COPRESENCE_UUID}: {}",
+                    adv_data.len(),
+                    hex::encode(&adv_data)
+                );
+                Some(handle)
+            }
+            Err(e) => {
+                error!("{INNER_NAME}: couldn't start BLE advertising: {e}");
+                None
+            }
+        };
 
         let result = loop {
             tokio::select! {
@@ -182,5 +253,24 @@ mod tests {
         assert_eq!(&bytes[9..15], &[0u8; 6]);
         assert_eq!(bytes[15], 4);
         assert_eq!(&bytes[16..], &info);
+    }
+
+    #[test]
+    fn ble_advertisement_layout() {
+        let info = [0x06u8, 1, 2, 3];
+        let mac = [0x40, 0xD1, 0x33, 0x0C, 0x02, 0xD2];
+        let adv = gen_ble_advertisement(*b"0M3S", &info, mac, [0xAB, 0xCD]);
+        assert_eq!(adv[0], 0x48);
+        assert_eq!(&adv[1..4], &SERVICE_ID_HASH);
+        let len = u32::from_be_bytes(adv[4..8].try_into().unwrap()) as usize;
+        let inner = &adv[8..8 + len];
+        assert_eq!(inner[0], 0x23);
+        assert_eq!(&inner[1..4], &SERVICE_ID_HASH);
+        assert_eq!(&inner[4..8], b"0M3S");
+        assert_eq!(inner[8], 4);
+        assert_eq!(&inner[9..13], &info);
+        assert_eq!(&inner[13..19], &mac);
+        assert_eq!(&inner[19..], &[0, 0]);
+        assert_eq!(&adv[8 + len..], &[0xAB, 0xCD]);
     }
 }
