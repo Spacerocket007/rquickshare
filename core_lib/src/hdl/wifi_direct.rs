@@ -133,6 +133,14 @@ impl WifiDirectGroup {
         let p2p_dev = format!("p2p-dev-{wl}");
         info!("WifiDirect: using {wl} / {p2p_dev}");
 
+        // wpa_supplicant only lets root and the netdev group talk to it.
+        if let Err(e) = wpa_cli(&p2p_dev, &["ping"]).await {
+            return Err(anyhow!(
+                "no access to wpa_supplicant ({e}). One-time fix: \
+                 `sudo usermod -aG netdev $USER`, then reboot"
+            ));
+        }
+
         // Groups left over from an earlier run would block the new one.
         for old in group_ifaces(&wl) {
             let _ = wpa_cli(&p2p_dev, &["p2p_group_remove", &old]).await;
