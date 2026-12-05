@@ -21,39 +21,69 @@ pub(super) struct PhoneLink {
 }
 
 impl PhoneLink {
-    pub async fn join(ssid: &str, password: &str) -> Result<Self, anyhow::Error> {
+    pub async fn join(ssid: &str, password: &str, mhz: i32) -> Result<Self, anyhow::Error> {
         let iface = wireless_iface().ok_or_else(|| anyhow!("no Wi-Fi adapter"))?;
-        info!("PhoneLink: joining {ssid} on {iface}");
+        info!("PhoneLink: joining {ssid} ({mhz} MHz) on {iface}");
 
         // A connection left behind by an earlier run would have old details.
         let _ = run(&["nmcli", "connection", "delete", "id", CONNECTION_NAME]).await;
-        // The phone's network is brand new: look for it first.
-        let _ = run(&[
-            "nmcli", "--wait", "10", "device", "wifi", "rescan", "ifname", &iface, "ssid", ssid,
-        ])
-        .await;
+
+        // The phone's network was created a moment ago and our Wi-Fi hasn't
+        // seen it in a scan yet. A profile for a hidden network with the
+        // exact band and channel makes NetworkManager look for it directly.
+        let mut args: Vec<String> = [
+            "nmcli",
+            "connection",
+            "add",
+            "type",
+            "wifi",
+            "ifname",
+            &iface,
+            "con-name",
+            CONNECTION_NAME,
+            "ssid",
+            ssid,
+            "wifi-sec.key-mgmt",
+            "wpa-psk",
+            "wifi-sec.psk",
+            password,
+            "802-11-wireless.hidden",
+            "yes",
+            "connection.autoconnect",
+            "no",
+            "ipv6.method",
+            "ignore",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if let Some((band, channel)) = band_channel(mhz) {
+            args.extend(
+                ["802-11-wireless.band", band, "802-11-wireless.channel"]
+                    .iter()
+                    .map(|s| s.to_string()),
+            );
+            args.push(channel.to_string());
+        }
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        run(&refs)
+            .await
+            .map_err(|e| anyhow!(e.to_string().replace(password, "***")))?;
 
         let link = PhoneLink {
             iface: iface.clone(),
         };
         let mut last_err = anyhow!("not tried");
-        for hidden in ["no", "yes"] {
+        // The phone may need a few seconds to start its network.
+        for _ in 0..3 {
             match run(&[
                 "nmcli",
                 "--wait",
-                "25",
-                "device",
-                "wifi",
-                "connect",
-                ssid,
-                "password",
-                password,
-                "ifname",
-                &iface,
-                "name",
+                "20",
+                "connection",
+                "up",
+                "id",
                 CONNECTION_NAME,
-                "hidden",
-                hidden,
             ])
             .await
             {
@@ -62,9 +92,8 @@ impl PhoneLink {
                     return Ok(link);
                 }
                 Err(e) => {
-                    let _ = run(&["nmcli", "connection", "delete", "id", CONNECTION_NAME]).await;
-                    // The error repeats the command line: keep the password out of logs.
-                    last_err = anyhow!(e.to_string().replace(password, "***"));
+                    last_err = e;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
         }
@@ -81,6 +110,16 @@ impl PhoneLink {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         None
+    }
+}
+
+/// NetworkManager's band ("a" or "bg") and channel for a frequency in MHz.
+fn band_channel(mhz: i32) -> Option<(&'static str, i32)> {
+    match mhz {
+        2412..=2472 => Some(("bg", (mhz - 2407) / 5)),
+        2484 => Some(("bg", 14)),
+        5160..=5885 => Some(("a", (mhz - 5000) / 5)),
+        _ => None,
     }
 }
 

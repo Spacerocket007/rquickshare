@@ -1668,7 +1668,7 @@ impl OutboundRequest {
         self.bwu_join = Some(rx);
         tokio::spawn(async move {
             let result = async {
-                let link = super::phone_link::PhoneLink::join(&ssid, &password).await?;
+                let link = super::phone_link::PhoneLink::join(&ssid, &password, mhz).await?;
                 let ip: std::net::Ipv4Addr = match gateway.parse() {
                     Ok(ip) if ip != std::net::Ipv4Addr::UNSPECIFIED => ip,
                     _ => link

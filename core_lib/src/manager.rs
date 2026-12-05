@@ -53,8 +53,19 @@ impl TcpServer {
                 }
                 Some(i) = self.connect_receiver.recv() => {
                     info!("{INNER_NAME}: connect_receiver: got {:?}", i);
+                    let id = i.id.clone();
                     if let Err(e) = self.connect(cctk, i).await {
                         error!("{INNER_NAME}: error sending: {}", e.to_string());
+                        // The device couldn't be reached: let the UI show it
+                        // (and offer a retry) instead of waiting forever.
+                        let _ = self.sender.send(ChannelMessage {
+                            id,
+                            msg: channel::Message::Client(MessageClient {
+                                kind: TransferKind::Outbound,
+                                state: Some(TransferState::Disconnected),
+                                metadata: Default::default(),
+                            }),
+                        });
                     }
                 }
                 r = self.tcp_listener.accept() => {
