@@ -1741,7 +1741,9 @@ impl OutboundRequest {
                 if stream_read_exact(&mut self.socket, &mut len).await.is_err() {
                     break;
                 }
-                if let Err(e) = self._handle(len).await {
+                let r: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), anyhow::Error>> + Send + '_>> =
+                    Box::pin(self._handle(len));
+                if let Err(e) = r.await {
                     info!("After the file: {e}");
                     break;
                 }
