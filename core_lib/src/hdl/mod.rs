@@ -81,6 +81,9 @@ pub struct InnerState {
     // pub text_is_url: bool,
     // pub wifi_ssid: Option<String>,
     pub payload_buffers: HashMap<i64, Vec<u8>>,
+
+    // Wi-Fi Direct experiment: whether we already told the remote our mediums.
+    pub sent_bwu_retry: bool,
 }
 
 #[derive(Debug, Clone)]

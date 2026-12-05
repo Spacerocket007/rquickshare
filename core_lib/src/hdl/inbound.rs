@@ -1346,9 +1346,9 @@ impl InboundRequest {
     }
 
     /// Wi-Fi Direct experiment. Logs the phone's BANDWIDTH_UPGRADE_RETRY frame.
-    /// When it asks for our mediums and RQS_ADVERTISE_WIFI_DIRECT=1 is set,
-    /// answers that we can upgrade to Wi-Fi Direct. Without the variable,
-    /// nothing is sent, exactly like before.
+    /// With RQS_ADVERTISE_WIFI_DIRECT=1, sends our own list (Wi-Fi Direct and
+    /// Wi-Fi LAN) once per connection, and again whenever the phone asks.
+    /// Without the variable, nothing is sent, exactly like before.
     async fn handle_bandwidth_upgrade_retry(
         &mut self,
         v1_frame: &location_nearby_connections::V1Frame,
@@ -1364,9 +1364,12 @@ impl InboundRequest {
             retry.is_request
         );
 
+        // Answer when asked, and also once per connection without being asked:
+        // the phone only shares its list and never asks for ours.
         let advertise = std::env::var("RQS_ADVERTISE_WIFI_DIRECT").is_ok_and(|v| v == "1");
-        if retry.is_request() && advertise {
-            info!("BandwidthUpgradeRetry: answering that we support WifiDirect");
+        if advertise && (retry.is_request() || !self.state.sent_bwu_retry) {
+            self.state.sent_bwu_retry = true;
+            info!("BandwidthUpgradeRetry: telling the remote we support [WifiDirect, WifiLan]");
             let frame = location_nearby_connections::OfflineFrame {
                 version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
                 v1: Some(location_nearby_connections::V1Frame {
@@ -1378,6 +1381,8 @@ impl InboundRequest {
                         location_nearby_connections::BandwidthUpgradeRetryFrame {
                             supported_medium: vec![
                                 location_nearby_connections::bandwidth_upgrade_retry_frame::Medium::WifiDirect
+                                    .into(),
+                                location_nearby_connections::bandwidth_upgrade_retry_frame::Medium::WifiLan
                                     .into(),
                             ],
                             is_request: Some(false),
