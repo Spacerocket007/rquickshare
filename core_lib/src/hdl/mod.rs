@@ -16,6 +16,8 @@ mod blea;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use blea::*;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
+pub mod ble_gatt;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
 mod bluetooth;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use bluetooth::*;

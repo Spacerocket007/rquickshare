@@ -110,7 +110,27 @@ impl TcpServer {
     /// To be called inside a separate task if we want to handle concurrency
     pub async fn connect(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
         debug!("{INNER_NAME}: Connecting to: {}", si.addr);
-        let socket = TcpStream::connect(si.addr.clone()).await?;
+        // A phone found over Bluetooth LE: "ble:<endpoint ID>".
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let ble_endpoint = si
+            .addr
+            .strip_prefix(crate::hdl::ble_gatt::BLE_ADDR_PREFIX)
+            .map(str::to_string);
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        let ble_endpoint: Option<String> = None;
+
+        let via_ble = ble_endpoint.is_some();
+        let socket: Box<dyn crate::hdl::RqsStream> = match ble_endpoint {
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            Some(endpoint_id) => Box::new(crate::hdl::ble_gatt::connect(&endpoint_id).await?),
+            #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+            Some(_) => unreachable!(),
+            None => {
+                let socket = TcpStream::connect(si.addr.clone()).await?;
+                socket.set_nodelay(true)?;
+                Box::new(socket)
+            }
+        };
 
         let mut or = OutboundRequest::new(
             self.endpoint_id,
@@ -122,6 +142,7 @@ impl TcpServer {
                 device_type: crate::DeviceType::Unknown,
                 name: si.name,
             },
+            via_ble,
         );
 
         // Send connection request

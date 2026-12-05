@@ -15,13 +15,13 @@ use p256::{EncodedPoint, PublicKey};
 use prost::Message;
 use rand::Rng;
 use sha2::{Digest, Sha256, Sha512};
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::{Receiver, Sender};
 
+use super::inbound::{BwuHost, b_label, bwu_frame};
 use super::info::{InternalFileInfo, TransferMetadata, TransferPayload, TransferPayloadKind};
-use super::{InnerState, TextPayloadInfo, TextPayloadType, TransferState};
+use super::{InnerState, RqsStream, TextPayloadInfo, TextPayloadType, TransferState};
 use crate::channel::{self, ChannelMessage, MessageClient, TransferAction, TransferKind};
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium;
 use crate::location_nearby_connections::connection_response_frame::ResponseStatus;
@@ -63,24 +63,45 @@ pub enum OutboundPayload {
     },
 }
 
-#[derive(Debug)]
 pub struct OutboundRequest {
     endpoint_id: [u8; 4],
-    socket: TcpStream,
+    socket: Box<dyn RqsStream>,
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
     payload: OutboundPayload,
+    // Frame length prefix read so far (read() is cancel-safe, read_exact()
+    // is not).
+    header: [u8; 4],
+    header_len: usize,
+    // Connected over Bluetooth LE: the files move to our hotspot.
+    via_ble: bool,
+    bwu: Option<Box<BwuHost>>,
+    bwu_attempted: bool,
+    // The phone accepted while the move to the hotspot was still going on:
+    // send once it's done (or given up).
+    pending_send: bool,
+}
+
+// Written by hand because the connection itself has no Debug output.
+impl std::fmt::Debug for OutboundRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundRequest")
+            .field("state", &self.state)
+            .field("via_ble", &self.via_ble)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OutboundRequest {
     pub fn new(
         endpoint_id: [u8; 4],
-        socket: TcpStream,
+        socket: Box<dyn RqsStream>,
         id: String,
         sender: Sender<ChannelMessage>,
         payload: OutboundPayload,
         rdi: RemoteDeviceInfo,
+        via_ble: bool,
     ) -> Self {
         let receiver = sender.subscribe();
 
@@ -139,14 +160,38 @@ impl OutboundRequest {
             sender,
             receiver,
             payload,
+            header: [0; 4],
+            header_len: 0,
+            via_ble,
+            bwu: None,
+            bwu_attempted: false,
+            pending_send: false,
         }
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
-        // Buffer for the 4-byte length
-        let mut length_buf = [0u8; 4];
-
+        let listener = self.bwu.as_ref().and_then(|b| b.listener.as_ref());
+        let join_deadline = self.bwu.as_ref().map(|b| b.join_deadline);
         tokio::select! {
+            _ = async { tokio::time::sleep_until(join_deadline.unwrap()).await }, if listener.is_some() => {
+                warn!("BandwidthUpgrade: the phone didn't join the hotspot, staying on Bluetooth");
+                self.bwu = None;
+            },
+            conn = async { listener.unwrap().accept().await }, if listener.is_some() => {
+                match conn {
+                    Ok((stream, addr)) => {
+                        info!("BandwidthUpgrade: phone connected over Wi-Fi from {addr}");
+                        if let Err(e) = self.on_bwu_connection(stream).await {
+                            error!("BandwidthUpgrade: new channel failed, staying on the current one: {e}");
+                            self.bwu = None;
+                        }
+                    }
+                    Err(e) => {
+                        error!("BandwidthUpgrade: accept failed: {e}");
+                        self.bwu = None;
+                    }
+                }
+            },
             i = self.receiver.recv() => {
                 match i {
                     Ok(channel_msg) => {
@@ -176,13 +221,51 @@ impl OutboundRequest {
                     }
                 }
             },
-            h = stream_read_exact(&mut self.socket, &mut length_buf) => {
-                h?;
-
-                self._handle(length_buf).await?
+            h = self.socket.read(&mut self.header[self.header_len..]) => {
+                let n = h?;
+                if n == 0 {
+                    return Err(anyhow!("connection closed by remote"));
+                }
+                self.header_len += n;
+                if self.header_len == self.header.len() {
+                    self.header_len = 0;
+                    let length_buf = self.header;
+                    self._handle(length_buf).await?
+                }
             }
         }
 
+        // The phone accepted during the move to the hotspot: send now that
+        // it's over.
+        if self.pending_send && !self.bwu_busy() {
+            self.pending_send = false;
+            self.send_accepted().await?;
+        }
+
+        Ok(())
+    }
+
+    /// An upgrade started and the switch hasn't happened yet.
+    fn bwu_busy(&self) -> bool {
+        self.bwu
+            .as_ref()
+            .is_some_and(|b| b.listener.is_some() || b.new_socket.is_some())
+    }
+
+    /// Over Bluetooth LE, start the hotspot as soon as the phone has the
+    /// introduction: the phone joins while its user reads the request.
+    async fn start_upgrade(&mut self) -> Result<(), anyhow::Error> {
+        if self.bwu_attempted || !self.via_ble {
+            return Ok(());
+        }
+        if !matches!(self.payload, OutboundPayload::Files(_)) {
+            return Ok(());
+        }
+        self.bwu_attempted = true;
+        if let Err(e) = self.start_bwu_host(true).await {
+            warn!("BandwidthUpgrade: staying on Bluetooth: {e}");
+            self.bwu = None;
+        }
         Ok(())
     }
 
@@ -267,7 +350,11 @@ impl OutboundRequest {
                         }
                         .serialize(),
                     ),
-                    mediums: vec![Medium::WifiLan.into()],
+                    mediums: if self.via_ble {
+                        vec![Medium::WifiHotspot.into(), Medium::WifiLan.into()]
+                    } else {
+                        vec![Medium::WifiLan.into()]
+                    },
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -562,6 +649,14 @@ impl OutboundRequest {
                 trace!("Sending keepalive");
                 self.send_keepalive(true).await?;
             }
+            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
+                let event = v1_frame
+                    .bandwidth_upgrade_negotiation
+                    .as_ref()
+                    .map(|b| b.event_type());
+                info!("BandwidthUpgradeNegotiation: event {event:?}");
+                self.on_bwu_negotiation(v1_frame).await?;
+            }
             _ => {
                 error!("Unhandled offline frame encrypted: {:?}", offline);
             }
@@ -614,6 +709,7 @@ impl OutboundRequest {
                     true,
                 )
                 .await;
+                self.start_upgrade().await?;
             }
             TransferState::SentIntroduction => {
                 debug!("Processing State::SentIntroduction");
@@ -820,293 +916,11 @@ impl OutboundRequest {
                     true,
                 )
                 .await;
-
-                // Handle sending Text
-                if let Some(ref text_payload_info) = self.state.text_payload {
-                    let payload_id = text_payload_info.get_i64_value();
-
-                    if let OutboundPayload::Text { ref text, .. } = self.payload {
-                        let text_bytes = text.as_bytes().to_vec();
-                        let text_len = text_bytes.len() as i64;
-
-                        info!("Sending text payload, size: {}", text_len);
-
-                        let payload_header = PayloadHeader {
-                            id: Some(payload_id),
-                            r#type: Some(payload_header::PayloadType::Bytes.into()),
-                            total_size: Some(text_len),
-                            is_sensitive: Some(false),
-                            ..Default::default()
-                        };
-
-                        // Send the text content
-                        let wrapper = location_nearby_connections::OfflineFrame {
-                            version: Some(
-                                location_nearby_connections::offline_frame::Version::V1.into(),
-                            ),
-                            v1: Some(location_nearby_connections::V1Frame {
-                                r#type: Some(
-                                    location_nearby_connections::v1_frame::FrameType::PayloadTransfer
-                                        .into(),
-                                ),
-                                payload_transfer: Some(PayloadTransferFrame {
-                                    packet_type: Some(PacketType::Data.into()),
-                                    payload_chunk: Some(PayloadChunk {
-                                        offset: Some(0),
-                                        flags: Some(0),
-                                        body: Some(text_bytes.clone()),
-                                    }),
-                                    payload_header: Some(payload_header.clone()),
-                                    ..Default::default()
-                                }),
-                                ..Default::default()
-                            }),
-                        };
-
-                        self.encrypt_and_send(&wrapper).await?;
-
-                        // Send lastChunk marker
-                        let wrapper = location_nearby_connections::OfflineFrame {
-                            version: Some(
-                                location_nearby_connections::offline_frame::Version::V1.into(),
-                            ),
-                            v1: Some(location_nearby_connections::V1Frame {
-                                r#type: Some(
-                                    location_nearby_connections::v1_frame::FrameType::PayloadTransfer
-                                        .into(),
-                                ),
-                                payload_transfer: Some(PayloadTransferFrame {
-                                    packet_type: Some(PacketType::Data.into()),
-                                    payload_chunk: Some(PayloadChunk {
-                                        offset: Some(text_len),
-                                        flags: Some(1), // lastChunk
-                                        body: Some(vec![]),
-                                    }),
-                                    payload_header: Some(payload_header),
-                                    ..Default::default()
-                                }),
-                                ..Default::default()
-                            }),
-                        };
-
-                        self.encrypt_and_send(&wrapper).await?;
-
-                        // Update progress
-                        self.update_state(
-                            |e| {
-                                if let Some(tmd) = e.transfer_metadata.as_mut() {
-                                    tmd.ack_bytes = text_len as u64;
-                                }
-                            },
-                            true,
-                        )
-                        .await;
-
-                        // Mark as finished
-                        info!("Text transfer finished");
-                        self.update_state(
-                            |e| {
-                                e.state = TransferState::Finished;
-                            },
-                            true,
-                        )
-                        .await;
-                        self.disconnection().await?;
-                        return Ok(());
-                    }
-                }
-
-                // Handle sending Files
-                let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
-                info!("We are sending: {:?}", ids);
-                let mut ids_iter = ids.into_iter();
-
-                // Loop through all files
-                'send_all_files: loop {
-                    let current = match ids_iter.next() {
-                        Some(i) => i,
-                        None => {
-                            info!("All files have been transferred");
-                            self.update_state(
-                                |e| {
-                                    e.state = TransferState::Finished;
-                                },
-                                true,
-                            )
-                            .await;
-                            self.disconnection().await?;
-                            // Breaking instead of NotAnError to allow peacefull termination
-                            break;
-                        }
-                    };
-
-                    // Loop until we reached end of file
-                    loop {
-                        // Since this task's runtime is blocked with the outer loop,
-                        // OutboundRequest::handle() will not be called again.
-                        // Thus, we need to check for cancellation here.
-                        match self.receiver.try_recv() {
-                            Ok(channel_msg) => {
-                                if channel_msg.id == self.state.id {
-                                    // TODO: if-let chains will be available in 1.88
-                                    if let channel::Message::Lib { action } = &channel_msg.msg {
-                                        debug!("outbound: got: {:?}", channel_msg);
-                                        match action {
-                                            TransferAction::TransferCancel => {
-                                                self.update_state(
-                                                    |e| {
-                                                        e.state = TransferState::Cancelled;
-                                                    },
-                                                    true,
-                                                )
-                                                .await;
-                                                self.disconnection().await?;
-                                                break 'send_all_files;
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                match e {
-                                    TryRecvError::Empty => {}
-                                    e => {
-                                        error!("inbound: channel error: {}", e)
-                                    }
-                                };
-                            }
-                        };
-
-                        // Workaround to limit scope of the immutable borrow on self
-                        let (curr_state, buffer, bytes_read) = {
-                            let curr_state = match self.state.transferred_files.get(&current) {
-                                Some(s) => s,
-                                None => break,
-                            };
-
-                            info!("> Currently sending {:?}", curr_state.file_url);
-                            if curr_state.bytes_transferred == curr_state.total_size {
-                                debug!("File {current} finished");
-                                self.update_state(
-                                    |e| {
-                                        e.transferred_files.remove(&current);
-                                    },
-                                    false,
-                                )
-                                .await;
-                                break;
-                            }
-
-                            if curr_state.file.is_none() {
-                                warn!("File {current} is none");
-                                break;
-                            }
-
-                            let mut buffer = vec![0u8; 512 * 1024];
-                            let bytes_read = curr_state.file.as_ref().unwrap().read(&mut buffer)?;
-
-                            (
-                                InternalFileInfo {
-                                    payload_id: curr_state.payload_id,
-                                    file_url: curr_state.file_url.clone(),
-                                    bytes_transferred: curr_state.bytes_transferred,
-                                    total_size: curr_state.total_size,
-                                    file: None,
-                                },
-                                buffer,
-                                bytes_read,
-                            )
-                        };
-
-                        let sending_buffer = buffer[..bytes_read].to_vec();
-                        info!(
-                            "> File ready: {bytes_read} bytes && {} && left to send: {} with current offset: {}",
-                            sending_buffer.len(),
-                            curr_state.total_size - curr_state.bytes_transferred,
-                            curr_state.bytes_transferred
-                        );
-
-                        let payload_header = PayloadHeader {
-                            id: Some(current),
-                            r#type: Some(payload_header::PayloadType::File.into()),
-                            total_size: Some(curr_state.total_size),
-                            is_sensitive: Some(false),
-                            file_name: curr_state
-                                .file_url
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned()),
-                            ..Default::default()
-                        };
-
-                        let wrapper = location_nearby_connections::OfflineFrame {
-							version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-							v1: Some(location_nearby_connections::V1Frame {
-								r#type: Some(
-									location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
-								),
-								payload_transfer: Some(PayloadTransferFrame {
-									packet_type: Some(PacketType::Data.into()),
-									payload_chunk: Some(PayloadChunk {
-										offset: Some(curr_state.bytes_transferred),
-										flags: Some(0),
-										body: Some(buffer[..bytes_read].to_vec()),
-									}),
-									payload_header: Some(payload_header.clone()),
-									..Default::default()
-								}),
-								..Default::default()
-							}),
-						};
-
-                        self.encrypt_and_send(&wrapper).await?;
-                        self.update_state(
-                            |e| {
-                                if let Some(mu) = e.transferred_files.get_mut(&current) {
-                                    mu.bytes_transferred += bytes_read as i64;
-                                }
-
-                                if let Some(tmd) = e.transfer_metadata.as_mut() {
-                                    tmd.ack_bytes += bytes_read as u64;
-                                }
-                            },
-                            true,
-                        )
-                        .await;
-
-                        // If we just sent the last bytes of the file, mark it as finished
-                        if curr_state.bytes_transferred + bytes_read as i64 == curr_state.total_size
-                        {
-                            debug!(
-                                "File {current} finished, curr offset: {} over total: {}",
-                                curr_state.bytes_transferred + bytes_read as i64,
-                                curr_state.total_size
-                            );
-
-                            let wrapper = location_nearby_connections::OfflineFrame {
-								version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-								v1: Some(location_nearby_connections::V1Frame {
-									r#type: Some(
-										location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
-									),
-									payload_transfer: Some(PayloadTransferFrame {
-										packet_type: Some(PacketType::Data.into()),
-										payload_chunk: Some(PayloadChunk {
-											offset: Some(curr_state.total_size),
-											flags: Some(1), // lastChunk
-											body: Some(vec![]),
-										}),
-										payload_header: Some(payload_header),
-										..Default::default()
-									}),
-									..Default::default()
-								}),
-							};
-
-                            self.encrypt_and_send(&wrapper).await?;
-                            break;
-                        }
-                    }
+                if self.bwu_busy() {
+                    info!("Waiting for the phone to finish moving to the hotspot");
+                    self.pending_send = true;
+                } else {
+                    self.send_accepted().await?;
                 }
             }
             sharing_nearby::connection_response_frame::Status::Reject
@@ -1141,6 +955,550 @@ impl OutboundRequest {
             }
         }
 
+        Ok(())
+    }
+
+    /// The phone accepted: send the text or the files.
+    async fn send_accepted(&mut self) -> Result<(), anyhow::Error> {
+        // Handle sending Text
+        if let Some(ref text_payload_info) = self.state.text_payload {
+            let payload_id = text_payload_info.get_i64_value();
+
+            if let OutboundPayload::Text { ref text, .. } = self.payload {
+                let text_bytes = text.as_bytes().to_vec();
+                let text_len = text_bytes.len() as i64;
+
+                info!("Sending text payload, size: {}", text_len);
+
+                let payload_header = PayloadHeader {
+                    id: Some(payload_id),
+                    r#type: Some(payload_header::PayloadType::Bytes.into()),
+                    total_size: Some(text_len),
+                    is_sensitive: Some(false),
+                    ..Default::default()
+                };
+
+                // Send the text content
+                let wrapper = location_nearby_connections::OfflineFrame {
+                    version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                    v1: Some(location_nearby_connections::V1Frame {
+                        r#type: Some(
+                            location_nearby_connections::v1_frame::FrameType::PayloadTransfer
+                                .into(),
+                        ),
+                        payload_transfer: Some(PayloadTransferFrame {
+                            packet_type: Some(PacketType::Data.into()),
+                            payload_chunk: Some(PayloadChunk {
+                                offset: Some(0),
+                                flags: Some(0),
+                                body: Some(text_bytes.clone()),
+                            }),
+                            payload_header: Some(payload_header.clone()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                };
+
+                self.encrypt_and_send(&wrapper).await?;
+
+                // Send lastChunk marker
+                let wrapper = location_nearby_connections::OfflineFrame {
+                    version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                    v1: Some(location_nearby_connections::V1Frame {
+                        r#type: Some(
+                            location_nearby_connections::v1_frame::FrameType::PayloadTransfer
+                                .into(),
+                        ),
+                        payload_transfer: Some(PayloadTransferFrame {
+                            packet_type: Some(PacketType::Data.into()),
+                            payload_chunk: Some(PayloadChunk {
+                                offset: Some(text_len),
+                                flags: Some(1), // lastChunk
+                                body: Some(vec![]),
+                            }),
+                            payload_header: Some(payload_header),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                };
+
+                self.encrypt_and_send(&wrapper).await?;
+
+                // Update progress
+                self.update_state(
+                    |e| {
+                        if let Some(tmd) = e.transfer_metadata.as_mut() {
+                            tmd.ack_bytes = text_len as u64;
+                        }
+                    },
+                    true,
+                )
+                .await;
+
+                // Mark as finished
+                info!("Text transfer finished");
+                self.update_state(
+                    |e| {
+                        e.state = TransferState::Finished;
+                    },
+                    true,
+                )
+                .await;
+                self.disconnection().await?;
+                return Ok(());
+            }
+        }
+
+        // Handle sending Files
+        let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
+        info!("We are sending: {:?}", ids);
+        let mut ids_iter = ids.into_iter();
+
+        // Loop through all files
+        'send_all_files: loop {
+            let current = match ids_iter.next() {
+                Some(i) => i,
+                None => {
+                    info!("All files have been transferred");
+                    self.update_state(
+                        |e| {
+                            e.state = TransferState::Finished;
+                        },
+                        true,
+                    )
+                    .await;
+                    self.disconnection().await?;
+                    // Breaking instead of NotAnError to allow peacefull termination
+                    break;
+                }
+            };
+
+            // Loop until we reached end of file
+            loop {
+                // Since this task's runtime is blocked with the outer loop,
+                // OutboundRequest::handle() will not be called again.
+                // Thus, we need to check for cancellation here.
+                match self.receiver.try_recv() {
+                    Ok(channel_msg) => {
+                        if channel_msg.id == self.state.id {
+                            // TODO: if-let chains will be available in 1.88
+                            if let channel::Message::Lib { action } = &channel_msg.msg {
+                                debug!("outbound: got: {:?}", channel_msg);
+                                match action {
+                                    TransferAction::TransferCancel => {
+                                        self.update_state(
+                                            |e| {
+                                                e.state = TransferState::Cancelled;
+                                            },
+                                            true,
+                                        )
+                                        .await;
+                                        self.disconnection().await?;
+                                        break 'send_all_files;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        match e {
+                            TryRecvError::Empty => {}
+                            e => {
+                                error!("inbound: channel error: {}", e)
+                            }
+                        };
+                    }
+                };
+
+                // Workaround to limit scope of the immutable borrow on self
+                let (curr_state, buffer, bytes_read) = {
+                    let curr_state = match self.state.transferred_files.get(&current) {
+                        Some(s) => s,
+                        None => break,
+                    };
+
+                    info!("> Currently sending {:?}", curr_state.file_url);
+                    if curr_state.bytes_transferred == curr_state.total_size {
+                        debug!("File {current} finished");
+                        self.update_state(
+                            |e| {
+                                e.transferred_files.remove(&current);
+                            },
+                            false,
+                        )
+                        .await;
+                        break;
+                    }
+
+                    if curr_state.file.is_none() {
+                        warn!("File {current} is none");
+                        break;
+                    }
+
+                    let mut buffer = vec![0u8; 512 * 1024];
+                    let bytes_read = curr_state.file.as_ref().unwrap().read(&mut buffer)?;
+
+                    (
+                        InternalFileInfo {
+                            payload_id: curr_state.payload_id,
+                            file_url: curr_state.file_url.clone(),
+                            bytes_transferred: curr_state.bytes_transferred,
+                            total_size: curr_state.total_size,
+                            file: None,
+                        },
+                        buffer,
+                        bytes_read,
+                    )
+                };
+
+                let sending_buffer = buffer[..bytes_read].to_vec();
+                info!(
+                    "> File ready: {bytes_read} bytes && {} && left to send: {} with current offset: {}",
+                    sending_buffer.len(),
+                    curr_state.total_size - curr_state.bytes_transferred,
+                    curr_state.bytes_transferred
+                );
+
+                let payload_header = PayloadHeader {
+                    id: Some(current),
+                    r#type: Some(payload_header::PayloadType::File.into()),
+                    total_size: Some(curr_state.total_size),
+                    is_sensitive: Some(false),
+                    file_name: curr_state
+                        .file_url
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned()),
+                    ..Default::default()
+                };
+
+                let wrapper = location_nearby_connections::OfflineFrame {
+                    version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                    v1: Some(location_nearby_connections::V1Frame {
+                        r#type: Some(
+                            location_nearby_connections::v1_frame::FrameType::PayloadTransfer
+                                .into(),
+                        ),
+                        payload_transfer: Some(PayloadTransferFrame {
+                            packet_type: Some(PacketType::Data.into()),
+                            payload_chunk: Some(PayloadChunk {
+                                offset: Some(curr_state.bytes_transferred),
+                                flags: Some(0),
+                                body: Some(buffer[..bytes_read].to_vec()),
+                            }),
+                            payload_header: Some(payload_header.clone()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                };
+
+                self.encrypt_and_send(&wrapper).await?;
+                self.update_state(
+                    |e| {
+                        if let Some(mu) = e.transferred_files.get_mut(&current) {
+                            mu.bytes_transferred += bytes_read as i64;
+                        }
+
+                        if let Some(tmd) = e.transfer_metadata.as_mut() {
+                            tmd.ack_bytes += bytes_read as u64;
+                        }
+                    },
+                    true,
+                )
+                .await;
+
+                // If we just sent the last bytes of the file, mark it as finished
+                if curr_state.bytes_transferred + bytes_read as i64 == curr_state.total_size {
+                    debug!(
+                        "File {current} finished, curr offset: {} over total: {}",
+                        curr_state.bytes_transferred + bytes_read as i64,
+                        curr_state.total_size
+                    );
+
+                    let wrapper = location_nearby_connections::OfflineFrame {
+                        version: Some(
+                            location_nearby_connections::offline_frame::Version::V1.into(),
+                        ),
+                        v1: Some(location_nearby_connections::V1Frame {
+                            r#type: Some(
+                                location_nearby_connections::v1_frame::FrameType::PayloadTransfer
+                                    .into(),
+                            ),
+                            payload_transfer: Some(PayloadTransferFrame {
+                                packet_type: Some(PacketType::Data.into()),
+                                payload_chunk: Some(PayloadChunk {
+                                    offset: Some(curr_state.total_size),
+                                    flags: Some(1), // lastChunk
+                                    body: Some(vec![]),
+                                }),
+                                payload_header: Some(payload_header),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                    };
+
+                    self.encrypt_and_send(&wrapper).await?;
+                    break;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Starts a Wi-Fi link the phone can join (RQS_BWU=hotspot: a hotspot
+    /// run by NetworkManager; RQS_BWU=host: a Wi-Fi Direct group) and offers
+    /// it with UPGRADE_PATH_AVAILABLE.
+    async fn start_bwu_host(&mut self, hotspot: bool) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+            EventType, UpgradePathInfo, upgrade_path_info,
+        };
+
+        // Listen on IPv6 and IPv4 at once (Linux sockets accept IPv4 too
+        // unless net.ipv6.bindv6only is set).
+        let socket = tokio::net::TcpSocket::new_v6()?;
+        socket.bind(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::UNSPECIFIED,
+            0,
+            0,
+            0,
+        )))?;
+        let listener = socket.listen(1)?;
+        let port = listener.local_addr()?.port();
+
+        let mut mhz = 0;
+        let (link, label, info): (Box<dyn Send + Sync>, String, UpgradePathInfo) = if hotspot {
+            info!("BandwidthUpgrade: starting a hotspot");
+            let h = super::hotspot::Hotspot::start().await?;
+            mhz = h.frequency;
+            let info = UpgradePathInfo {
+                medium: Some(upgrade_path_info::Medium::WifiHotspot.into()),
+                wifi_hotspot_credentials: Some(upgrade_path_info::WifiHotspotCredentials {
+                    ssid: Some(h.ssid.clone()),
+                    password: Some(h.password.clone()),
+                    port: Some(port as i32),
+                    gateway: Some(h.gateway.clone()),
+                    frequency: Some(h.frequency),
+                    ..Default::default()
+                }),
+                supports_disabling_encryption: Some(false),
+                supports_client_introduction_ack: Some(true),
+                ..Default::default()
+            };
+            let label = format!("hotspot {} ({} MHz, {})", h.ssid, h.frequency, h.iface);
+            (Box::new(h), label, info)
+        } else {
+            info!("BandwidthUpgrade: starting a Wi-Fi Direct group");
+            let g = super::wifi_direct::WifiDirectGroup::start().await?;
+            let info = UpgradePathInfo {
+                medium: Some(upgrade_path_info::Medium::WifiDirect.into()),
+                wifi_direct_credentials: Some(upgrade_path_info::WifiDirectCredentials {
+                    ssid: Some(g.ssid.clone()),
+                    password: Some(g.passphrase.clone()),
+                    port: Some(port as i32),
+                    frequency: Some(g.frequency),
+                    ip_v6_address: g.ipv6_link_local.map(|a| a.to_vec()),
+                    ..Default::default()
+                }),
+                supports_disabling_encryption: Some(false),
+                supports_client_introduction_ack: Some(true),
+                ..Default::default()
+            };
+            let label = format!("Wi-Fi Direct {} ({} MHz)", g.ssid, g.frequency);
+            (Box::new(g), label, info)
+        };
+        info!("BandwidthUpgrade: listening on port {port} for {label}");
+
+        let frame = location_nearby_connections::OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(location_nearby_connections::V1Frame {
+                r#type: Some(
+                    location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
+                        .into(),
+                ),
+                bandwidth_upgrade_negotiation: Some(
+                    location_nearby_connections::BandwidthUpgradeNegotiationFrame {
+                        event_type: Some(EventType::UpgradePathAvailable.into()),
+                        upgrade_path_info: Some(info),
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            }),
+        };
+
+        self.bwu = Some(Box::new(BwuHost {
+            _link: link,
+            label,
+            mhz,
+            listener: Some(listener),
+            join_deadline: tokio::time::Instant::now() + Duration::from_secs(20),
+            new_socket: None,
+            sent_last_write: false,
+            got_last_write: false,
+            sent_safe_to_close: false,
+            got_safe_to_close: false,
+            pending: Vec::new(),
+        }));
+
+        info!("BandwidthUpgrade: offering it to the phone (UPGRADE_PATH_AVAILABLE)");
+        self.encrypt_and_send(&frame).await
+    }
+
+    /// The phone connected over Wi-Fi Direct: read its CLIENT_INTRODUCTION
+    /// (sent unencrypted on the new channel), acknowledge it, then announce
+    /// LAST_WRITE on the old channel.
+    async fn on_bwu_connection(
+        &mut self,
+        mut stream: tokio::net::TcpStream,
+    ) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+
+        stream.set_nodelay(true)?;
+
+        let mut len = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut len)).await??;
+        let len = u32::from_be_bytes(len) as usize;
+        if len > SANE_FRAME_LENGTH as usize {
+            return Err(anyhow!("introduction frame too large ({len})"));
+        }
+        let mut data = vec![0u8; len];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut data)).await??;
+
+        let frame = OfflineFrame::decode(&*data)?;
+        let bwu = frame
+            .v1
+            .as_ref()
+            .and_then(|v| v.bandwidth_upgrade_negotiation.as_ref())
+            .ok_or_else(|| anyhow!("first frame on the new channel is not a BWU frame"))?;
+        if bwu.event_type() != EventType::ClientIntroduction {
+            return Err(anyhow!(
+                "expected CLIENT_INTRODUCTION, got {:?}",
+                bwu.event_type()
+            ));
+        }
+        info!(
+            "BandwidthUpgrade: CLIENT_INTRODUCTION {:?}",
+            bwu.client_introduction
+        );
+
+        let ack = bwu_frame(EventType::ClientIntroductionAck);
+        let ack = ack.encode_to_vec();
+        stream.write_all(&(ack.len() as u32).to_be_bytes()).await?;
+        stream.write_all(&ack).await?;
+        stream.flush().await?;
+
+        {
+            let b = self
+                .bwu
+                .as_mut()
+                .ok_or_else(|| anyhow!("no upgrade in progress"))?;
+            b.listener = None;
+            b.new_socket = Some(stream);
+            b.sent_last_write = true;
+        }
+        info!("BandwidthUpgrade: sending LAST_WRITE_TO_PRIOR_CHANNEL on the old channel");
+        self.encrypt_and_send(&bwu_frame(EventType::LastWriteToPriorChannel))
+            .await?;
+        self.bwu_progress().await
+    }
+
+    /// LAST_WRITE / SAFE_TO_CLOSE / UPGRADE_FAILURE from the phone.
+    async fn on_bwu_negotiation(
+        &mut self,
+        v1_frame: &location_nearby_connections::V1Frame,
+    ) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+
+        let Some(frame) = v1_frame.bandwidth_upgrade_negotiation.as_ref() else {
+            return Ok(());
+        };
+        let Some(b) = self.bwu.as_mut() else {
+            return Ok(());
+        };
+        match frame.event_type() {
+            EventType::LastWriteToPriorChannel => b.got_last_write = true,
+            EventType::SafeToClosePriorChannel => b.got_safe_to_close = true,
+            EventType::UpgradeFailure => {
+                warn!(
+                    "BandwidthUpgrade: the phone reported UPGRADE_FAILURE, staying on the current connection"
+                );
+                self.bwu = None;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+        self.bwu_progress().await
+    }
+
+    /// Moves the close handshake forward, and switches to the new channel once
+    /// both sides are done with the old one. Frames on the old channel use up
+    /// sequence numbers, so it must be drained before reading the new one.
+    async fn bwu_progress(&mut self) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+
+        let Some(b) = self.bwu.as_mut() else {
+            return Ok(());
+        };
+        if b.sent_last_write && b.got_last_write && !b.sent_safe_to_close {
+            b.sent_safe_to_close = true;
+            info!("BandwidthUpgrade: sending SAFE_TO_CLOSE_PRIOR_CHANNEL");
+            self.encrypt_and_send(&bwu_frame(EventType::SafeToClosePriorChannel))
+                .await?;
+        }
+
+        let Some(b) = self.bwu.as_mut() else {
+            return Ok(());
+        };
+        if b.sent_safe_to_close && b.got_safe_to_close {
+            if let Some(new_socket) = b.new_socket.take() {
+                // Like Nearby: say goodbye on the old channel with an
+                // unencrypted DISCONNECTION frame. The phone waits to read
+                // one frame on the old channel before it closes it and
+                // resumes sending on the new one.
+                let bye = location_nearby_connections::OfflineFrame {
+                    version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                    v1: Some(location_nearby_connections::V1Frame {
+                        r#type: Some(
+                            location_nearby_connections::v1_frame::FrameType::Disconnection.into(),
+                        ),
+                        disconnection: Some(location_nearby_connections::DisconnectionFrame {
+                            request_safe_to_disconnect: Some(false),
+                            ack_safe_to_disconnect: Some(false),
+                        }),
+                        ..Default::default()
+                    }),
+                };
+                if let Err(e) = self.send_frame(bye.encode_to_vec()).await {
+                    debug!("BandwidthUpgrade: DISCONNECTION on the old channel: {e}");
+                }
+                let _ = self.socket.flush().await;
+                // Read the phone's own DISCONNECTION (or the close) so ours
+                // gets delivered before the old channel goes away.
+                let mut buf = [0u8; 512];
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), self.socket.read(&mut buf)).await;
+
+                info!("BandwidthUpgrade: switched to {}", b_label(&self.bwu));
+
+                let mut old = std::mem::replace(&mut self.socket, Box::new(new_socket));
+                self.header_len = 0;
+                let _ = old.shutdown().await;
+                drop(old);
+                let pending = self
+                    .bwu
+                    .as_mut()
+                    .map(|b| std::mem::take(&mut b.pending))
+                    .unwrap_or_default();
+                for frame in pending {
+                    self.encrypt_and_send(&frame).await?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1325,6 +1683,16 @@ impl OutboundRequest {
     }
 
     async fn encrypt_and_send(&mut self, frame: &OfflineFrame) -> Result<(), anyhow::Error> {
+        let is_bwu = frame.v1.as_ref().is_some_and(|v| {
+            v.r#type()
+                == location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
+        });
+        if let Some(b) = self.bwu.as_mut() {
+            if b.sent_last_write && b.new_socket.is_some() && !is_bwu {
+                b.pending.push(frame.clone());
+                return Ok(());
+            }
+        }
         let d2d_msg = DeviceToDeviceMessage {
             sequence_number: Some(self.get_server_seq_inc().await),
             message: Some(frame.encode_to_vec()),

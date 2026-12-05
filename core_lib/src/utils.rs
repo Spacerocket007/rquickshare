@@ -101,6 +101,12 @@ pub fn gen_mdns_endpoint_info(device_type: u8, device_name: &str) -> String {
 
 pub fn parse_mdns_endpoint_info(encoded_str: &str) -> Result<(DeviceType, String), anyhow::Error> {
     let decoded_bytes = URL_SAFE_NO_PAD.decode(encoded_str)?;
+    parse_endpoint_info(&decoded_bytes)
+}
+
+/// Quick Share endpoint info: 1 byte flags (device type in bits 1-3),
+/// 16 bytes salt and key, 1 byte name length, name, then optional fields.
+pub fn parse_endpoint_info(decoded_bytes: &[u8]) -> Result<(DeviceType, String), anyhow::Error> {
     if decoded_bytes.len() < 19 {
         return Err(anyhow!("Invalid data length"));
     }

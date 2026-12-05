@@ -73,23 +73,23 @@ pub struct InboundRequest {
 /// sides close the old (Bluetooth) channel with LAST_WRITE / SAFE_TO_CLOSE and
 /// we switch `socket` over to the new one. Encryption keys and sequence
 /// numbers carry over unchanged.
-struct BwuHost {
+pub(super) struct BwuHost {
     // Kept alive for the rest of the transfer; dropping it stops the link.
-    _link: Box<dyn Send + Sync>,
-    label: String,
-    mhz: i32,
-    listener: Option<tokio::net::TcpListener>,
+    pub(super) _link: Box<dyn Send + Sync>,
+    pub(super) label: String,
+    pub(super) mhz: i32,
+    pub(super) listener: Option<tokio::net::TcpListener>,
     // Give up on the phone joining after this (Wi-Fi off on the phone, out
     // of range...), so a paused Wi-Fi connection comes back.
-    join_deadline: tokio::time::Instant,
-    new_socket: Option<tokio::net::TcpStream>,
-    sent_last_write: bool,
-    got_last_write: bool,
-    sent_safe_to_close: bool,
-    got_safe_to_close: bool,
+    pub(super) join_deadline: tokio::time::Instant,
+    pub(super) new_socket: Option<tokio::net::TcpStream>,
+    pub(super) sent_last_write: bool,
+    pub(super) got_last_write: bool,
+    pub(super) sent_safe_to_close: bool,
+    pub(super) got_safe_to_close: bool,
     // Frames to send once on the new link: after LAST_WRITE nothing else may
     // go over the old one.
-    pending: Vec<OfflineFrame>,
+    pub(super) pending: Vec<OfflineFrame>,
 }
 
 // Written by hand because the connection itself has no Debug output.
@@ -2013,7 +2013,7 @@ fn log_bandwidth_upgrade_negotiation(v1_frame: &location_nearby_connections::V1F
 }
 
 /// A bandwidth-upgrade frame with only an event type.
-fn bwu_frame(
+pub(super) fn bwu_frame(
     event: location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType,
 ) -> OfflineFrame {
     OfflineFrame {
@@ -2033,6 +2033,6 @@ fn bwu_frame(
     }
 }
 
-fn b_label(bwu: &Option<Box<BwuHost>>) -> &str {
+pub(super) fn b_label(bwu: &Option<Box<BwuHost>>) -> &str {
     bwu.as_ref().map(|b| b.label.as_str()).unwrap_or("")
 }

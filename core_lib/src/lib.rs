@@ -23,8 +23,8 @@ use crate::hdl::MDnsServer;
 use crate::manager::TcpServer;
 
 pub mod channel;
-pub mod errors;
 mod config;
+pub mod errors;
 pub use config::{set_offline_transfers, set_prefer_direct};
 pub use hdl::info::TransferLink;
 pub mod hdl;
@@ -236,8 +236,28 @@ impl RQS {
             });
         }
 
-        let discovery = MDnsDiscovery::new(sender)?;
-        tracker.spawn(async move { discovery.run(ctk.clone()).await });
+        // Phones that can receive also show up over Bluetooth LE, without a
+        // shared network. With "Always Use Direct Wi-Fi", that's the only way
+        // we look for them, so the list has no duplicates.
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        {
+            if config::bluetooth_enabled() {
+                let ble = hdl::ble_gatt::BleDiscovery::new(sender.clone());
+                let ctk_ble = ctk.clone();
+                tracker.spawn(async move {
+                    if let Err(e) = ble.run(ctk_ble).await {
+                        error!("BleDiscovery: {e}");
+                    }
+                });
+            }
+        }
+
+        if config::announce_on_network() {
+            let discovery = MDnsDiscovery::new(sender)?;
+            tracker.spawn(async move { discovery.run(ctk.clone()).await });
+        } else {
+            info!("MDnsDiscovery: not looking on the local network (direct Wi-Fi preferred)");
+        }
 
         Ok(())
     }
