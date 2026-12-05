@@ -1629,12 +1629,36 @@ impl InboundRequest {
         };
         if b.sent_safe_to_close && b.got_safe_to_close {
             if let Some(new_socket) = b.new_socket.take() {
-                info!(
-                    "BandwidthUpgrade: switched to {}",
-                    b.label
-                );
-                let old = std::mem::replace(&mut self.socket, Box::new(new_socket));
+                // Like Nearby: say goodbye on the old channel with an
+                // unencrypted DISCONNECTION frame. The phone waits to read
+                // one frame on the old channel before it closes it and
+                // resumes sending on the new one.
+                let bye = location_nearby_connections::OfflineFrame {
+                    version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                    v1: Some(location_nearby_connections::V1Frame {
+                        r#type: Some(
+                            location_nearby_connections::v1_frame::FrameType::Disconnection.into(),
+                        ),
+                        disconnection: Some(location_nearby_connections::DisconnectionFrame {
+                            request_safe_to_disconnect: Some(false),
+                            ack_safe_to_disconnect: Some(false),
+                        }),
+                        ..Default::default()
+                    }),
+                };
+                if let Err(e) = self.send_frame(bye.encode_to_vec()).await {
+                    debug!("BandwidthUpgrade: DISCONNECTION on the old channel: {e}");
+                }
+                let _ = self.socket.flush().await;
+                // Read the phone's own DISCONNECTION (or the close) so ours
+                // gets delivered before the old channel goes away.
+                let mut buf = [0u8; 512];
+                let _ = tokio::time::timeout(Duration::from_secs(2), self.socket.read(&mut buf)).await;
+
+                info!("BandwidthUpgrade: switched to {}", b_label(&self.bwu));
+                let mut old = std::mem::replace(&mut self.socket, Box::new(new_socket));
                 self.header_len = 0;
+                let _ = old.shutdown().await;
                 drop(old);
             }
         }
@@ -1895,4 +1919,8 @@ fn bwu_frame(
             ..Default::default()
         }),
     }
+}
+
+fn b_label(bwu: &Option<Box<BwuHost>>) -> &str {
+    bwu.as_ref().map(|b| b.label.as_str()).unwrap_or("")
 }
