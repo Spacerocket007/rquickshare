@@ -1741,11 +1741,17 @@ impl OutboundRequest {
                 if stream_read_exact(&mut self.socket, &mut len).await.is_err() {
                     break;
                 }
-                let r: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), anyhow::Error>> + Send + '_>> =
-                    Box::pin(self._handle(len));
-                if let Err(e) = r.await {
-                    info!("After the file: {e}");
+                let n = u32::from_be_bytes(len) as usize;
+                if n > SANE_FRAME_LENGTH as usize {
                     break;
+                }
+                let mut data = vec![0u8; n];
+                if stream_read_exact(&mut self.socket, &mut data).await.is_err() {
+                    break;
+                }
+                match self.decrypt_offline(&data).await {
+                    Ok(f) => self.log_after_send(f).await,
+                    Err(e) => info!("After the file, unreadable frame: {e}"),
                 }
             }
         })
@@ -1761,6 +1767,57 @@ impl OutboundRequest {
             started.elapsed().as_secs_f32()
         );
         closed
+    }
+
+    /// Decrypt one frame without acting on it (used after the file is sent).
+    async fn decrypt_offline(
+        &mut self,
+        data: &[u8],
+    ) -> Result<location_nearby_connections::OfflineFrame, anyhow::Error> {
+        let smsg = SecureMessage::decode(data)?;
+        let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
+        hmac.update(&smsg.header_and_body);
+        if !hmac
+            .finalize()
+            .into_bytes()
+            .as_slice()
+            .eq(smsg.signature.as_slice())
+        {
+            return Err(anyhow!("hmac!=signature"));
+        }
+        let header_and_body = HeaderAndBody::decode(&*smsg.header_and_body)?;
+        let key = self.state.decrypt_key.as_ref().unwrap();
+        let mut cipher = Cipher::new_256(key[..AES_256_KEY_LEN].try_into()?);
+        cipher.set_auto_padding(true);
+        let decrypted = cipher.cbc_decrypt(header_and_body.header.iv(), &header_and_body.body);
+        let d2d_msg = DeviceToDeviceMessage::decode(&*decrypted)?;
+        let _ = self.get_client_seq_inc().await;
+        Ok(location_nearby_connections::OfflineFrame::decode(
+            d2d_msg.message(),
+        )?)
+    }
+
+    async fn log_after_send(&mut self, offline: location_nearby_connections::OfflineFrame) {
+        let Some(v1) = offline.v1.as_ref() else {
+            return;
+        };
+        use location_nearby_connections::v1_frame::FrameType;
+        match v1.r#type() {
+            FrameType::KeepAlive => {
+                let _ = self.send_keepalive(true).await;
+            }
+            FrameType::PayloadTransfer => {
+                let pt = v1.payload_transfer.as_ref();
+                let body = pt
+                    .and_then(|p| p.payload_chunk.as_ref())
+                    .and_then(|c| c.body.as_ref());
+                match body.map(|b| sharing_nearby::Frame::decode(b.as_slice())) {
+                    Some(Ok(f)) => info!("The phone says: {:?}", f.v1),
+                    _ => info!("The phone sent a payload frame: {:?}", pt),
+                }
+            }
+            t => info!("The phone sent {:?}: {:?}", t, v1),
+        }
     }
 
     async fn disconnection(&mut self) -> Result<(), anyhow::Error> {
