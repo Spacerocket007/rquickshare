@@ -21,6 +21,7 @@ mod bluetooth;
 pub use bluetooth::*;
 mod inbound;
 pub use inbound::*;
+mod hotspot;
 mod wifi_direct;
 
 /// A connection the receiver can read from and write to:

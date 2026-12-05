@@ -66,7 +66,9 @@ pub struct InboundRequest {
 /// we switch `socket` over to the new one. Encryption keys and sequence
 /// numbers carry over unchanged.
 struct BwuHost {
-    group: super::wifi_direct::WifiDirectGroup,
+    // Kept alive for the rest of the transfer; dropping it stops the link.
+    _link: Box<dyn Send + Sync>,
+    label: String,
     listener: Option<tokio::net::TcpListener>,
     new_socket: Option<tokio::net::TcpStream>,
     sent_last_write: bool,
@@ -158,7 +160,7 @@ impl InboundRequest {
             conn = async { listener.unwrap().accept().await }, if listener.is_some() => {
                 match conn {
                     Ok((stream, addr)) => {
-                        info!("BandwidthUpgrade: phone connected over Wi-Fi Direct from {addr}");
+                        info!("BandwidthUpgrade: phone connected over Wi-Fi from {addr}");
                         if let Err(e) = self.on_bwu_connection(stream).await {
                             error!("BandwidthUpgrade: new channel failed, staying on the current one: {e}");
                             self.bwu = None;
@@ -1187,8 +1189,8 @@ impl InboundRequest {
         // Direct (we would join as a client); for now we only log its answer.
         match std::env::var("RQS_BWU").as_deref() {
             Ok("request") => self.send_upgrade_path_request().await?,
-            Ok("host") => {
-                if let Err(e) = self.start_bwu_host().await {
+            Ok(mode @ ("host" | "hotspot")) => {
+                if let Err(e) = self.start_bwu_host(mode == "hotspot").await {
                     warn!("BandwidthUpgrade: staying on the current connection: {e}");
                     self.bwu = None;
                 }
@@ -1434,18 +1436,16 @@ impl InboundRequest {
         Ok(())
     }
 
-    /// Hosts a Wi-Fi Direct group and offers it to the phone (UPGRADE_PATH_AVAILABLE).
-    async fn start_bwu_host(&mut self) -> Result<(), anyhow::Error> {
+    /// Starts a Wi-Fi link the phone can join (RQS_BWU=hotspot: a hotspot
+    /// run by NetworkManager; RQS_BWU=host: a Wi-Fi Direct group) and offers
+    /// it with UPGRADE_PATH_AVAILABLE.
+    async fn start_bwu_host(&mut self, hotspot: bool) -> Result<(), anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
             upgrade_path_info, EventType, UpgradePathInfo,
         };
 
-        info!("BandwidthUpgrade: starting a Wi-Fi Direct group");
-        let group = super::wifi_direct::WifiDirectGroup::start().await?;
-
-        // Listen on IPv6 (link-local on the group, scope = its interface) and
-        // IPv4 at the same time.
-        // Linux sockets accept IPv4 too unless net.ipv6.bindv6only is set.
+        // Listen on IPv6 and IPv4 at once (Linux sockets accept IPv4 too
+        // unless net.ipv6.bindv6only is set).
         let socket = tokio::net::TcpSocket::new_v6()?;
         socket.bind(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
             std::net::Ipv6Addr::UNSPECIFIED,
@@ -1455,11 +1455,47 @@ impl InboundRequest {
         )))?;
         let listener = socket.listen(1)?;
         let port = listener.local_addr()?.port();
-        info!(
-            "BandwidthUpgrade: listening on port {port} (group {}, ifindex {:?})",
-            group.iface,
-            group.ifindex()
-        );
+
+        let (link, label, info): (Box<dyn Send + Sync>, String, UpgradePathInfo) = if hotspot {
+            info!("BandwidthUpgrade: starting a hotspot");
+            let h = super::hotspot::Hotspot::start().await?;
+            let info = UpgradePathInfo {
+                medium: Some(upgrade_path_info::Medium::WifiHotspot.into()),
+                wifi_hotspot_credentials: Some(upgrade_path_info::WifiHotspotCredentials {
+                    ssid: Some(h.ssid.clone()),
+                    password: Some(h.password.clone()),
+                    port: Some(port as i32),
+                    gateway: Some(h.gateway.clone()),
+                    frequency: Some(h.frequency),
+                    ..Default::default()
+                }),
+                supports_disabling_encryption: Some(false),
+                supports_client_introduction_ack: Some(true),
+                ..Default::default()
+            };
+            let label = format!("hotspot {} ({} MHz, {})", h.ssid, h.frequency, h.iface);
+            (Box::new(h), label, info)
+        } else {
+            info!("BandwidthUpgrade: starting a Wi-Fi Direct group");
+            let g = super::wifi_direct::WifiDirectGroup::start().await?;
+            let info = UpgradePathInfo {
+                medium: Some(upgrade_path_info::Medium::WifiDirect.into()),
+                wifi_direct_credentials: Some(upgrade_path_info::WifiDirectCredentials {
+                    ssid: Some(g.ssid.clone()),
+                    password: Some(g.passphrase.clone()),
+                    port: Some(port as i32),
+                    frequency: Some(g.frequency),
+                    ip_v6_address: g.ipv6_link_local.map(|a| a.to_vec()),
+                    ..Default::default()
+                }),
+                supports_disabling_encryption: Some(false),
+                supports_client_introduction_ack: Some(true),
+                ..Default::default()
+            };
+            let label = format!("Wi-Fi Direct {} ({} MHz)", g.ssid, g.frequency);
+            (Box::new(g), label, info)
+        };
+        info!("BandwidthUpgrade: listening on port {port} for {label}");
 
         let frame = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
@@ -1471,22 +1507,7 @@ impl InboundRequest {
                 bandwidth_upgrade_negotiation: Some(
                     location_nearby_connections::BandwidthUpgradeNegotiationFrame {
                         event_type: Some(EventType::UpgradePathAvailable.into()),
-                        upgrade_path_info: Some(UpgradePathInfo {
-                            medium: Some(upgrade_path_info::Medium::WifiDirect.into()),
-                            wifi_direct_credentials: Some(
-                                upgrade_path_info::WifiDirectCredentials {
-                                    ssid: Some(group.ssid.clone()),
-                                    password: Some(group.passphrase.clone()),
-                                    port: Some(port as i32),
-                                    frequency: Some(group.frequency),
-                                    ip_v6_address: group.ipv6_link_local.map(|a| a.to_vec()),
-                                    ..Default::default()
-                                },
-                            ),
-                            supports_disabling_encryption: Some(false),
-                            supports_client_introduction_ack: Some(true),
-                            ..Default::default()
-                        }),
+                        upgrade_path_info: Some(info),
                         ..Default::default()
                     },
                 ),
@@ -1495,7 +1516,8 @@ impl InboundRequest {
         };
 
         self.bwu = Some(Box::new(BwuHost {
-            group,
+            _link: link,
+            label,
             listener: Some(listener),
             new_socket: None,
             sent_last_write: false,
@@ -1504,7 +1526,7 @@ impl InboundRequest {
             got_safe_to_close: false,
         }));
 
-        info!("BandwidthUpgrade: offering Wi-Fi Direct to the phone (UPGRADE_PATH_AVAILABLE)");
+        info!("BandwidthUpgrade: offering it to the phone (UPGRADE_PATH_AVAILABLE)");
         self.encrypt_and_send(&frame).await
     }
 
@@ -1608,8 +1630,8 @@ impl InboundRequest {
         if b.sent_safe_to_close && b.got_safe_to_close {
             if let Some(new_socket) = b.new_socket.take() {
                 info!(
-                    "BandwidthUpgrade: switched to Wi-Fi Direct ({}, {} MHz)",
-                    b.group.ssid, b.group.frequency
+                    "BandwidthUpgrade: switched to {}",
+                    b.label
                 );
                 let old = std::mem::replace(&mut self.socket, Box::new(new_socket));
                 self.header_len = 0;

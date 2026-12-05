@@ -31,7 +31,7 @@ fn in_flatpak() -> bool {
 }
 
 /// Builds a command that runs on the host, also from inside Flatpak.
-fn host_command(args: &[&str]) -> std::process::Command {
+pub(super) fn host_command(args: &[&str]) -> std::process::Command {
     if in_flatpak() {
         let mut c = std::process::Command::new("flatpak-spawn");
         c.arg("--host").args(args);
@@ -44,7 +44,7 @@ fn host_command(args: &[&str]) -> std::process::Command {
 }
 
 /// Runs a host command and returns its trimmed stdout.
-async fn run(args: &[&str]) -> Result<String, anyhow::Error> {
+pub(super) async fn run(args: &[&str]) -> Result<String, anyhow::Error> {
     let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let out = tokio::task::spawn_blocking(move || {
         let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
@@ -73,12 +73,12 @@ async fn wpa_cli(iface: &str, cmd: &[&str]) -> Result<String, anyhow::Error> {
 
 /// The first wireless interface (the one with a `wireless` folder in sysfs),
 /// skipping Wi-Fi Direct group interfaces.
-fn wireless_iface() -> Option<String> {
+pub(super) fn wireless_iface() -> Option<String> {
     let mut names: Vec<String> = std::fs::read_dir("/sys/class/net")
         .ok()?
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| !n.starts_with("p2p-") && Path::new(&format!("/sys/class/net/{n}/wireless")).exists())
+        .filter(|n| !n.starts_with("p2p-") && !n.starts_with("pkt") && Path::new(&format!("/sys/class/net/{n}/wireless")).exists())
         .collect();
     names.sort();
     names.into_iter().next()
