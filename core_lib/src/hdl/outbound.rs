@@ -770,7 +770,9 @@ impl OutboundRequest {
                 debug!("Processing State::SentIntroduction");
                 self.process_consent(v1_frame).await?;
             }
-            TransferState::SendingFiles => {}
+            TransferState::SendingFiles => {
+                info!("The phone sent {:?}: {:?}", v1_frame.r#type(), v1_frame);
+            }
             _ => {
                 info!(
                     "Unhandled connection state in process_transfer_setup: {:?}",
@@ -1731,12 +1733,17 @@ impl OutboundRequest {
     async fn wait_for_remote_close(&mut self) -> bool {
         let _ = self.socket.flush().await;
         let started = std::time::Instant::now();
-        let mut buf = vec![0u8; 16 * 1024];
+        // Keep reading (and answering keep-alives) so we see what the phone
+        // says about the file; it closes the connection once it's saved.
         let closed = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                match self.socket.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => continue,
+                let mut len = [0u8; 4];
+                if stream_read_exact(&mut self.socket, &mut len).await.is_err() {
+                    break;
+                }
+                if let Err(e) = self._handle(len).await {
+                    info!("After the file: {e}");
+                    break;
                 }
             }
         })
