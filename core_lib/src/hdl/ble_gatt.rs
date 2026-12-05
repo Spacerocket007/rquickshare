@@ -65,6 +65,11 @@ static FAILED: Lazy<Mutex<HashMap<Address, Instant>>> = Lazy::new(|| Mutex::new(
 static IN_USE: Lazy<Mutex<std::collections::HashSet<Address>>> =
     Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
 
+/// Reads in a row that got no answer. A few of them, or no Bluetooth news at
+/// all for a while, mean BlueZ is stuck (usually on a connection attempt left
+/// over from before): discovery then cleans up and starts over.
+static FAIL_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// How long a phone's connection from discovery is kept open, so tapping it
 /// doesn't need a new connection (its address changes every few seconds).
 const KEEP_CONNECTED: Duration = Duration::from_secs(45);
@@ -95,6 +100,8 @@ impl BleDiscovery {
                 ..Default::default()
             })
             .await?;
+        forget_stale(&adapter).await;
+        FAIL_STREAK.store(0, std::sync::atomic::Ordering::SeqCst);
         let mut events = adapter.discover_devices_with_changes().await?;
         info!("{INNER_NAME}: looking for phones over Bluetooth LE");
 
@@ -145,6 +152,7 @@ impl BleDiscovery {
                 .await;
                 match result {
                     Ok(Ok(found)) => {
+                        FAIL_STREAK.store(0, std::sync::atomic::Ordering::SeqCst);
                         if let Some(f) = &found {
                             info!(
                                 "{INNER_NAME}: {} ({}) at {addr}, read in {:.1}s",
@@ -173,14 +181,18 @@ impl BleDiscovery {
                     Ok(Err(e)) => {
                         debug!("{INNER_NAME}: reading {addr}: {e}");
                         FAILED.lock().unwrap().insert(addr, Instant::now());
+                        FAIL_STREAK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     Err(_) => {
                         debug!("{INNER_NAME}: reading {addr}: timed out");
                         FAILED.lock().unwrap().insert(addr, Instant::now());
+                        FAIL_STREAK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
-                // Also cancels a connection attempt still pending.
+                // Also cancels a connection attempt still pending, and drops
+                // the device so BlueZ holds nothing for it.
                 let _ = disconnect(&reader_adapter, addr).await;
+                let _ = forget(&reader_adapter, addr).await;
             }
         });
 
@@ -198,14 +210,34 @@ impl BleDiscovery {
         }
 
         let mut last_try: HashMap<Address, Instant> = HashMap::new();
+        let mut last_event = Instant::now();
+        let mut check = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
                 _ = ctk.cancelled() => {
                     info!("{INNER_NAME}: tracker cancelled, breaking");
                     break;
                 }
+                _ = check.tick() => {
+                    let streak = FAIL_STREAK.load(std::sync::atomic::Ordering::SeqCst);
+                    let quiet = last_event.elapsed() > Duration::from_secs(20);
+                    if (streak >= 3 || quiet) && !super::sending() {
+                        warn!(
+                            "{INNER_NAME}: Bluetooth looks stuck ({}); cleaning up and scanning again",
+                            if quiet { "no devices seen for 20s".to_string() } else { format!("{streak} devices didn't answer") }
+                        );
+                        FAIL_STREAK.store(0, std::sync::atomic::Ordering::SeqCst);
+                        FAILED.lock().unwrap().clear();
+                        last_try.clear();
+                        drop(events);
+                        forget_stale(&adapter).await;
+                        events = adapter.discover_devices_with_changes().await?;
+                        last_event = Instant::now();
+                    }
+                }
                 ev = events.next() => {
                     let Some(ev) = ev else { break };
+                    last_event = Instant::now();
                     let AdapterEvent::DeviceAdded(addr) = ev else { continue };
                     let Ok(device) = adapter.device(addr) else { continue };
                     let has_nearby = device
@@ -332,6 +364,39 @@ async fn connect_le(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Err(anyhow!("GATT services not resolved"))
+}
+
+/// Removes a device BlueZ remembers but that isn't paired, connected or in
+/// use: that also cancels a connection attempt left pending (which would
+/// otherwise block every other connection and pause scanning).
+async fn forget(adapter: &bluer::Adapter, addr: Address) -> bool {
+    if IN_USE.lock().unwrap().contains(&addr) {
+        return false;
+    }
+    let Ok(device) = adapter.device(addr) else {
+        return false;
+    };
+    if device.is_paired().await.unwrap_or(true) || device.is_connected().await.unwrap_or(true) {
+        return false;
+    }
+    adapter.remove_device(addr).await.is_ok()
+}
+
+/// Clean slate: forget every unpaired, unconnected device, including ones a
+/// previous run (or another app) left half-connected.
+async fn forget_stale(adapter: &bluer::Adapter) {
+    let Ok(addrs) = adapter.device_addresses().await else {
+        return;
+    };
+    let mut n = 0;
+    for addr in addrs {
+        if forget(adapter, addr).await {
+            n += 1;
+        }
+    }
+    if n > 0 {
+        debug!("{INNER_NAME}: forgot {n} stale Bluetooth devices");
+    }
 }
 
 async fn disconnect(adapter: &bluer::Adapter, addr: Address) -> Result<(), anyhow::Error> {
