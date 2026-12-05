@@ -58,6 +58,8 @@ pub struct InboundRequest {
     header_len: usize,
     // Wi-Fi Direct upgrade in progress (RQS_BWU=host), if any.
     bwu: Option<Box<BwuHost>>,
+    // When the UI was last told about file progress.
+    last_progress: Option<std::time::Instant>,
 }
 
 /// State of a bandwidth upgrade where the laptop hosts a Wi-Fi Direct group.
@@ -105,6 +107,7 @@ impl InboundRequest {
             header: [0u8; 4],
             header_len: 0,
             bwu: None,
+            last_progress: None,
         }
     }
 
@@ -269,7 +272,7 @@ impl InboundRequest {
                 .await;
             }
             _ => {
-                debug!("Handling SecureMessage frame");
+                trace!("Handling SecureMessage frame");
                 let smsg = SecureMessage::decode(&*frame_data)?;
                 self.decrypt_and_process_secure_message(&smsg).await?;
             }
@@ -749,7 +752,7 @@ impl InboundRequest {
                         }
                     }
                     payload_header::PayloadType::File => {
-                        info!("Processing PayloadType::File");
+                        trace!("Processing PayloadType::File");
                         let payload_id = header.id();
 
                         let file_internal = self
@@ -786,13 +789,22 @@ impl InboundRequest {
                                 .write_all_at(chunk.body(), current_offset as u64)?;
                             file_internal.bytes_transferred += chunk_size as i64;
 
+                            // Tell the UI at most every 100 ms: one message per
+                            // chunk floods the channel on fast links.
+                            let now = std::time::Instant::now();
+                            let inform = self
+                                .last_progress
+                                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(100));
+                            if inform {
+                                self.last_progress = Some(now);
+                            }
                             self.update_state(
                                 |e| {
                                     if let Some(tmd) = e.transfer_metadata.as_mut() {
                                         tmd.ack_bytes += chunk_size as u64;
                                     }
                                 },
-                                true,
+                                inform,
                             )
                             .await;
                         } else if (chunk.flags() & 1) == 1 {
