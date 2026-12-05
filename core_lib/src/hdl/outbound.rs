@@ -1128,8 +1128,12 @@ impl OutboundRequest {
                     // "Sent" only means handed to the network: wait for the
                     // phone to take everything before the link (maybe the
                     // phone's own Wi-Fi) goes away.
-                    self.disconnection().await?;
-                    self.wait_for_remote_close().await;
+                    // Don't say goodbye first: a Disconnection frame makes
+                    // the phone drop data it hasn't written yet. It closes
+                    // the connection itself once the file is saved.
+                    if !self.wait_for_remote_close().await {
+                        let _ = self.disconnection().await;
+                    }
                     self.update_state(
                         |e| {
                             e.state = TransferState::Finished;
@@ -1724,11 +1728,11 @@ impl OutboundRequest {
 
     /// Waits (up to 20 s) for the phone to close the connection, which it
     /// does once it has read everything, including our DISCONNECTION frame.
-    async fn wait_for_remote_close(&mut self) {
+    async fn wait_for_remote_close(&mut self) -> bool {
         let _ = self.socket.flush().await;
         let started = std::time::Instant::now();
         let mut buf = vec![0u8; 16 * 1024];
-        let closed = tokio::time::timeout(Duration::from_secs(20), async {
+        let closed = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 match self.socket.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
@@ -1747,6 +1751,7 @@ impl OutboundRequest {
             },
             started.elapsed().as_secs_f32()
         );
+        closed
     }
 
     async fn disconnection(&mut self) -> Result<(), anyhow::Error> {
