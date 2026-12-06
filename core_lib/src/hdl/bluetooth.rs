@@ -107,6 +107,8 @@ pub struct BluetoothServer {
     sender: Sender<ChannelMessage>,
     // "A phone nearby is sharing" events from the BLE listener.
     nearby: tokio::sync::Mutex<tokio::sync::broadcast::Receiver<()>>,
+    // Hidden from others: no advertising, no coded name, no connections.
+    visibility: tokio::sync::watch::Receiver<crate::Visibility>,
 }
 
 impl BluetoothServer {
@@ -114,11 +116,13 @@ impl BluetoothServer {
         endpoint_id: [u8; 4],
         sender: Sender<ChannelMessage>,
         nearby: tokio::sync::broadcast::Receiver<()>,
+        visibility: tokio::sync::watch::Receiver<crate::Visibility>,
     ) -> Self {
         Self {
             endpoint_id,
             sender,
             nearby: tokio::sync::Mutex::new(nearby),
+            visibility,
         }
     }
 
@@ -224,26 +228,39 @@ impl BluetoothServer {
         // Dropping the handle stops it, so it lives until we return.
         let mac = adapter.address().await?;
         let adv_data = gen_ble_advertisement(self.endpoint_id, &endpoint_info, mac.0, rand::random());
-        let adv = Advertisement {
-            advertisement_type: AdvType::Peripheral,
-            service_data: [(COPRESENCE_UUID, adv_data.clone())].into(),
-            discoverable: Some(true),
-            secondary_channel: Some(SecondaryChannel::OneM),
-            ..Default::default()
+        let advertise = || async {
+            let adv = Advertisement {
+                advertisement_type: AdvType::Peripheral,
+                service_data: [(COPRESENCE_UUID, adv_data.clone())].into(),
+                discoverable: Some(true),
+                secondary_channel: Some(SecondaryChannel::OneM),
+                ..Default::default()
+            };
+            match adapter.advertise(adv).await {
+                Ok(handle) => {
+                    info!(
+                        "{INNER_NAME}: BLE advertising {} bytes under {COPRESENCE_UUID}: {}",
+                        adv_data.len(),
+                        hex::encode(&adv_data)
+                    );
+                    Some(handle)
+                }
+                Err(e) => {
+                    error!("{INNER_NAME}: couldn't start BLE advertising: {e}");
+                    None
+                }
+            }
         };
-        let _adv_handle = match adapter.advertise(adv).await {
-            Ok(handle) => {
-                info!(
-                    "{INNER_NAME}: BLE advertising {} bytes under {COPRESENCE_UUID}: {}",
-                    adv_data.len(),
-                    hex::encode(&adv_data)
-                );
-                Some(handle)
-            }
-            Err(e) => {
-                error!("{INNER_NAME}: couldn't start BLE advertising: {e}");
-                None
-            }
+        let mut visibility = self.visibility.clone();
+        let mut visible = !matches!(*visibility.borrow_and_update(), crate::Visibility::Invisible);
+        // Dropping the handle stops advertising.
+        #[allow(unused_assignments)]
+        let mut adv_handle = if visible {
+            advertise().await
+        } else {
+            info!("{INNER_NAME}: hidden from others, not advertising");
+            let _ = adapter.set_discoverable(old_discoverable).await;
+            None
         };
 
         const CODED_FOR: std::time::Duration = std::time::Duration::from_secs(90);
@@ -256,8 +273,34 @@ impl BluetoothServer {
                     info!("{INNER_NAME}: tracker cancelled, stopping");
                     break Ok(());
                 }
+                changed = visibility.changed() => {
+                    if changed.is_err() {
+                        continue;
+                    }
+                    let now_visible =
+                        !matches!(*visibility.borrow_and_update(), crate::Visibility::Invisible);
+                    if now_visible == visible {
+                        continue;
+                    }
+                    visible = now_visible;
+                    if visible {
+                        info!("{INNER_NAME}: visible again, advertising");
+                        let _ = adapter.set_discoverable(true).await;
+                        adv_handle = advertise().await;
+                    } else {
+                        info!("{INNER_NAME}: hidden from others, advertising stopped");
+                        adv_handle = None;
+                        let _ = adapter.set_discoverable(old_discoverable).await;
+                        if coded_until.take().is_some() {
+                            let _ = adapter.set_alias(old_alias.clone()).await;
+                        }
+                    }
+                }
                 ev = nearby.recv() => {
                     if matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        continue;
+                    }
+                    if !visible {
                         continue;
                     }
                     if coded_until.is_none() {
@@ -280,6 +323,11 @@ impl BluetoothServer {
                         break Err(anyhow!("BlueZ closed the RFCOMM profile"));
                     };
                     let addr = request.device();
+                    if !visible {
+                        info!("{INNER_NAME}: hidden from others, refusing {addr}");
+                        request.reject(bluer::rfcomm::ReqError::Rejected);
+                        continue;
+                    }
                     info!("{INNER_NAME}: connection request from {addr}");
                     match request.accept() {
                         Ok(stream) => {

@@ -176,6 +176,7 @@ impl RQS {
                 endpoint_id[..4].try_into()?,
                 self.message_sender.clone(),
                 self.ble_sender.subscribe(),
+                self.visibility_receiver.clone(),
             );
             let ctk = ctoken.clone();
             tracker.spawn(async move {
