@@ -72,6 +72,29 @@ static IN_USE: Lazy<Mutex<std::collections::HashSet<Address>>> =
 /// answering): discovery keeps reading devices even though a send is on.
 static NEED_ADDRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// When the send now reaching a phone started, for the UI.
+static CONNECT_STARTED: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+
+/// Set when the user cancels a send that is still reaching the phone: the
+/// attempt stops after its current try (stopping halfway would leave
+/// Bluetooth stuck on a pending connection).
+static ABORT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How long the send has been reaching the phone over Bluetooth, and whether
+/// it is waiting to see the phone at a new address. None when no send is
+/// reaching a phone.
+pub fn connect_status() -> Option<(Duration, bool)> {
+    let started = (*CONNECT_STARTED.lock().unwrap())?;
+    Some((
+        started.elapsed(),
+        NEED_ADDRESS.load(std::sync::atomic::Ordering::SeqCst),
+    ))
+}
+
+pub(crate) fn abort_connect() {
+    ABORT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 static FAIL_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How long a phone's connection from discovery is kept open, so tapping it
@@ -511,10 +534,16 @@ pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
     impl Drop for Waiting {
         fn drop(&mut self) {
             NEED_ADDRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+            *CONNECT_STARTED.lock().unwrap() = None;
         }
     }
     let _waiting = Waiting;
-    while started.elapsed() < Duration::from_secs(40) {
+    let generation = ABORT.load(std::sync::atomic::Ordering::SeqCst);
+    *CONNECT_STARTED.lock().unwrap() = Some(started);
+    while started.elapsed() < Duration::from_secs(45) {
+        if ABORT.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            return Err(anyhow!("canceled"));
+        }
         let next = CHECKED
             .lock()
             .unwrap()
@@ -525,9 +554,13 @@ pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
                     .filter(|f| f.found_at.elapsed() < Duration::from_secs(90))
                     .map(|f| (*a, f.found_at))
             })
-            // Each address gets two tries: the first can hit discovery's
-            // connection just as it closes.
-            .filter(|(a, _)| tries.get(a).copied().unwrap_or(0) < 2)
+            // A fresh address gets two tries: the first can hit discovery's
+            // connection just as it closes. An older one most likely changed
+            // already: one try, then look for the new one.
+            .filter(|(a, t)| {
+                let limit = if t.elapsed() < KEEP_CONNECTED { 2 } else { 1 };
+                tries.get(a).copied().unwrap_or(0) < limit
+            })
             .max_by_key(|(_, t)| *t)
             .map(|(a, _)| a);
         let Some(addr) = next else {

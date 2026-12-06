@@ -134,7 +134,53 @@ impl TcpServer {
         let via_ble = ble_endpoint.is_some();
         let socket: Box<dyn crate::hdl::RqsStream> = match ble_endpoint {
             #[cfg(all(feature = "experimental", target_os = "linux"))]
-            Some(endpoint_id) => Box::new(crate::hdl::ble_gatt::connect(&endpoint_id).await?),
+            Some(endpoint_id) => {
+                // Reaching the phone can take a while: a cancel from the user
+                // must end it right away, not when it gives up.
+                let mut cancels = self.sender.subscribe();
+                let id = si.id.clone();
+                let canceled = async move {
+                    loop {
+                        match cancels.recv().await {
+                            Ok(ChannelMessage {
+                                id: i,
+                                msg:
+                                    channel::Message::Lib {
+                                        action: channel::TransferAction::TransferCancel,
+                                    },
+                            }) if i == id => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                std::future::pending::<()>().await
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                let mut attempt =
+                    tokio::spawn(async move { crate::hdl::ble_gatt::connect(&endpoint_id).await });
+                tokio::select! {
+                    r = &mut attempt => {
+                        let s: Box<dyn crate::hdl::RqsStream> =
+                            Box::new(r.map_err(|e| anyhow::anyhow!(e))??);
+                        s
+                    }
+                    _ = canceled => {
+                        info!("{INNER_NAME}: canceled while reaching the phone");
+                        crate::hdl::ble_gatt::abort_connect();
+                        // Let the attempt finish by itself, then let go.
+                        tokio::spawn(async move { drop(attempt.await) });
+                        let _ = self.sender.send(ChannelMessage {
+                            id: si.id.clone(),
+                            msg: channel::Message::Client(MessageClient {
+                                kind: TransferKind::Outbound,
+                                state: Some(TransferState::Cancelled),
+                                metadata: Default::default(),
+                            }),
+                        });
+                        return Ok(());
+                    }
+                }
+            }
             #[cfg(not(all(feature = "experimental", target_os = "linux")))]
             Some(_) => unreachable!(),
             None => {
@@ -147,7 +193,7 @@ impl TcpServer {
         let mut or = OutboundRequest::new(
             self.endpoint_id,
             socket,
-            si.id,
+            si.id.clone(),
             self.sender.clone(),
             si.ob,
             RemoteDeviceInfo {
@@ -162,8 +208,30 @@ impl TcpServer {
         // Send UKEY init
         or.send_ukey2_client_init().await?;
 
+        // A phone that took the connection but never answers would leave the
+        // send on "Connecting" forever: give up after a while (the user then
+        // sees it failed and can try again).
+        let handshake_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
+            let handshaking = matches!(
+                or.state.state,
+                TransferState::Initial
+                    | TransferState::SentUkeyClientInit
+                    | TransferState::SentUkeyClientFinish
+            );
             tokio::select! {
+                _ = tokio::time::sleep_until(handshake_deadline), if handshaking => {
+                    error!("{INNER_NAME}: the phone didn't answer the handshake");
+                    let _ = self.sender.send(ChannelMessage {
+                        id: si.id.clone(),
+                        msg: channel::Message::Client(MessageClient {
+                            kind: TransferKind::Outbound,
+                            state: Some(TransferState::Disconnected),
+                            metadata: Default::default(),
+                        }),
+                    });
+                    break;
+                },
                 _ = ctk.cancelled() => {
                     info!("{INNER_NAME}: tracker cancelled, breaking");
                     break;
@@ -173,13 +241,11 @@ impl TcpServer {
                         match e.downcast_ref() {
                             Some(AppError::NotAnError) => break,
                             None => {
-                                if or.state.state == TransferState::Initial {
-                                    break;
-                                }
-
+                                // Also when it failed early: the UI would
+                                // otherwise show "Connecting" forever.
                                 if or.state.state != TransferState::Finished && or.state.state != TransferState::Cancelled {
                                     let _ = self.sender.clone().send(ChannelMessage {
-                                        id: si.addr,
+                                        id: si.id.clone(),
                                         msg: channel::Message::Client(MessageClient {
                                             kind: TransferKind::Outbound,
                                             state: Some(TransferState::Disconnected),
