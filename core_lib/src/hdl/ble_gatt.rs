@@ -419,6 +419,12 @@ async fn forget(adapter: &bluer::Adapter, addr: Address) -> bool {
     if device.is_paired().await.unwrap_or(true) || device.is_connected().await.unwrap_or(true) {
         return false;
     }
+    // Only the Bluetooth LE addresses phones rotate through: a classic
+    // Bluetooth device may be a phone about to send us something (it
+    // connects over classic Bluetooth), and forgetting it breaks that.
+    if !matches!(device.address_type().await, Ok(bluer::AddressType::LeRandom)) {
+        return false;
+    }
     adapter.remove_device(addr).await.is_ok()
 }
 
