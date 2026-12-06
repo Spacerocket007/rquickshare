@@ -576,10 +576,19 @@ pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
         if ABORT.load(std::sync::atomic::Ordering::SeqCst) != generation {
             return Err(anyhow!("canceled"));
         }
+        // Only addresses Bluetooth still knows: one that's gone (the phone
+        // moved to a new address) fails right away, so don't waste a try.
+        let present: std::collections::HashSet<Address> = adapter
+            .device_addresses()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let next = CHECKED
             .lock()
             .unwrap()
             .iter()
+            .filter(|(a, _)| present.contains(a))
             .filter_map(|(a, f)| {
                 f.as_ref()
                     .filter(|f| f.endpoint_id == endpoint_id)
