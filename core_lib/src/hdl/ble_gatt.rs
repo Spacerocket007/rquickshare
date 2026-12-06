@@ -277,8 +277,16 @@ impl BleDiscovery {
                     if !has_nearby {
                         continue;
                     }
-                    if CHECKED.lock().unwrap().contains_key(&addr) {
-                        continue;
+                    {
+                        let mut checked = CHECKED.lock().unwrap();
+                        if let Some(entry) = checked.get_mut(&addr) {
+                            // A phone still advertising at this address:
+                            // it's current, a send should use it.
+                            if let Some(phone) = entry.as_mut() {
+                                phone.found_at = Instant::now();
+                            }
+                            continue;
+                        }
                     }
                     let now = Instant::now();
                     if FAILED
@@ -422,6 +430,17 @@ async fn forget_stale(adapter: &bluer::Adapter) {
     };
     let mut n = 0;
     for addr in addrs {
+        // A phone seen lately stays: a send may be about to use it, and
+        // forgetting it makes BlueZ answer "not present" until it shows
+        // up again.
+        let known_phone = CHECKED
+            .lock()
+            .unwrap()
+            .get(&addr)
+            .is_some_and(|f| f.as_ref().is_some_and(|f| f.found_at.elapsed() < Duration::from_secs(90)));
+        if known_phone {
+            continue;
+        }
         if forget(adapter, addr).await {
             n += 1;
         }
@@ -434,6 +453,10 @@ async fn forget_stale(adapter: &bluer::Adapter) {
 /// Disconnects every unpaired device that's connected and not carrying a
 /// transfer: the ones discovery connected to.
 async fn release_all(adapter: &bluer::Adapter) {
+    // A send is reaching the phone over the connection discovery opened.
+    if super::sending() {
+        return;
+    }
     let Ok(addrs) = adapter.device_addresses().await else {
         return;
     };
@@ -528,6 +551,9 @@ pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
     // discovery to see the phone at a new address.
     let started = Instant::now();
     let mut tries: HashMap<Address, u32> = HashMap::new();
+    // An address that just failed waits a moment before the next try: the
+    // phone is often only busy, or BlueZ needs to see it again.
+    let mut wait_until: HashMap<Address, Instant> = HashMap::new();
     let mut last_err = anyhow!("{endpoint_id} hasn't been seen over Bluetooth LE");
     // Cleared however this returns.
     struct Waiting;
@@ -558,8 +584,10 @@ pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
             // connection just as it closes. An older one most likely changed
             // already: one try, then look for the new one.
             .filter(|(a, t)| {
-                let limit = if t.elapsed() < KEEP_CONNECTED { 2 } else { 1 };
+                // Seen advertising lately: worth a few tries. Older: one.
+                let limit = if t.elapsed() < KEEP_CONNECTED { 3 } else { 1 };
                 tries.get(a).copied().unwrap_or(0) < limit
+                    && wait_until.get(a).is_none_or(|w| Instant::now() >= *w)
             })
             .max_by_key(|(_, t)| *t)
             .map(|(a, _)| a);
@@ -577,10 +605,7 @@ pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
             Ok(stream) => return Ok(stream),
             Err(e) => {
                 info!("BleSocket: {addr}: {e}");
-                // Gone for good: don't try it again.
-                if e.to_string().contains("not present") || e.to_string().contains("no answer") {
-                    tries.insert(addr, 2);
-                }
+                wait_until.insert(addr, Instant::now() + Duration::from_secs(3));
                 let _ = disconnect(&adapter, addr).await;
                 last_err = e;
                 tokio::time::sleep(Duration::from_millis(300)).await;
