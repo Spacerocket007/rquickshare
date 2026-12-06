@@ -216,7 +216,18 @@ impl RQS {
             .as_ref()
             .ok_or_else(|| anyhow!("The service wasn't first started"))?;
 
-        let ctk = CancellationToken::new();
+        // Starting again replaces the running search: two at once fight over
+        // Bluetooth ("operation already in progress") and the old one would
+        // never stop, so the service could never stop either. A child of the
+        // service's token, so stopping the service always ends it.
+        if let Some(old) = self.discovery_ctk.take() {
+            old.cancel();
+        }
+        let ctk = self
+            .ctoken
+            .as_ref()
+            .map(|it| it.child_token())
+            .unwrap_or_default();
         self.discovery_ctk = Some(ctk.clone());
 
         #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -290,7 +301,14 @@ impl RQS {
             //
             // If not, the TaskTracker may forever wait if task count is 0 when wait() was called
             tracker.close();
-            tracker.wait().await;
+            // Never hang: a task stuck on Bluetooth would otherwise keep the
+            // app on "Setting up" (or keep it from quitting) forever.
+            if tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
+                .await
+                .is_err()
+            {
+                warn!("Some tasks didn't stop in time; going on without them");
+            }
         }
 
         self.ctoken = None;
