@@ -25,7 +25,7 @@ use crate::manager::TcpServer;
 pub mod channel;
 mod config;
 pub mod errors;
-pub use config::{set_offline_transfers, set_prefer_direct};
+pub use config::{set_offline_transfers, set_prefer_direct, set_send_over_2g};
 pub use hdl::info::TransferLink;
 pub mod hdl;
 pub mod manager;

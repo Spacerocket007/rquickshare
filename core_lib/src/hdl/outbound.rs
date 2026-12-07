@@ -398,9 +398,7 @@ impl OutboundRequest {
 
     pub async fn send_connection_request(&mut self) -> Result<(), anyhow::Error> {
         let device_name = DEVICE_NAME.read().unwrap().clone();
-        // The laptop's Wi-Fi channel right now; the phone is most likely on
-        // the same network, so on the same channel.
-        let wifi_mhz = if self.via_ble { current_wifi_mhz().await } else { None };
+        let over_2g = crate::config::send_over_2g();
         let request = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
             v1: Some(location_nearby_connections::V1Frame {
@@ -420,7 +418,7 @@ impl OutboundRequest {
                     // Over Bluetooth LE, tell the phone what our Wi-Fi can do:
                     // without it the phone assumes 2.4 GHz only and starts its
                     // network there (a few MB/s instead of tens).
-                    medium_metadata: self.via_ble.then(|| our_medium_metadata(wifi_mhz)),
+                    medium_metadata: self.via_ble.then(|| our_medium_metadata(over_2g)),
                     // What the phone may offer to move the transfer to. With
                     // "Always Use Direct Wi-Fi", not the shared network.
                     mediums: if self.via_ble && !crate::config::announce_on_network() {
@@ -2295,8 +2293,13 @@ const CHANNELS_2_4: [i32; 11] = [
     2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
 ];
 
-/// The frequency (MHz) of the Wi-Fi network the laptop is on, if any.
-async fn current_wifi_mhz() -> Option<i32> {
+/// The laptop's Wi-Fi frequency (MHz) if it's on a radar (DFS) channel.
+///
+/// A phone on such a network can't put its direct link on the same channel
+/// (phone makers don't allow it there), so its radio switches between its
+/// Wi-Fi and the transfer: much slower. Laptop and phone are usually on the
+/// same network, so the laptop's channel is a good guess for the phone's.
+pub async fn wifi_radar_channel() -> Option<i32> {
     let iface = super::wifi_direct::wireless_iface()?;
     let out = super::wifi_direct::run(&[
         "nmcli", "-t", "-f", "IN-USE,FREQ", "device", "wifi", "list", "--rescan", "no", "ifname",
@@ -2304,43 +2307,29 @@ async fn current_wifi_mhz() -> Option<i32> {
     ])
     .await
     .ok()?;
-    out.lines()
+    let mhz: i32 = out
+        .lines()
         .find_map(|l| l.strip_prefix("*:"))
-        .and_then(|f| f.split_whitespace().next()?.parse().ok())
+        .and_then(|f| f.split_whitespace().next()?.parse().ok())?;
+    (5250..=5730).contains(&mhz).then_some(mhz)
 }
 
-/// Which channels to ask the phone to put its network on.
-///
-/// The phone stays on its own Wi-Fi during the transfer. Two networks on
-/// different channels of the same band make its radio switch back and
-/// forth (eduroam on 5 GHz: about 15x slower). Two bands work at the same
-/// time. So: the phone's own channel if it's on 5 GHz (also a radar
-/// channel: allowed while it's connected there on some phones), otherwise
-/// the other band.
-fn channels_for(wifi_mhz: Option<i32>) -> Vec<i32> {
-    match wifi_mhz {
-        Some(f @ 4900..=5900) => {
-            let mut c = vec![f];
-            c.extend(CHANNELS_2_4);
-            c
-        }
-        // On 2.4 GHz (or no Wi-Fi): 5 GHz first, as before.
-        _ => CLIENT_CHANNELS.to_vec(),
-    }
-}
-
-fn our_medium_metadata(wifi_mhz: Option<i32>) -> location_nearby_connections::MediumMetadata {
-    let channels = channels_for(wifi_mhz);
-    info!("BandwidthUpgrade: our Wi-Fi is on {wifi_mhz:?} MHz, asking the phone for channels {channels:?}");
+/// `over_2g`: tell the phone we only do 2.4 GHz, so it puts the transfer
+/// there (the other band from its radar-channel Wi-Fi: no switching).
+fn our_medium_metadata(over_2g: bool) -> location_nearby_connections::MediumMetadata {
+    let channels = if over_2g {
+        CHANNELS_2_4.to_vec()
+    } else {
+        CLIENT_CHANNELS.to_vec()
+    };
     use location_nearby_connections::{
         AvailableChannels, MediumMetadata, MediumRole, WifiDirectCliUsableChannels,
         WifiHotspotStaUsableChannels, medium_metadata::WifiDirectAuthType,
     };
     MediumMetadata {
-        supports_5_ghz: Some(true),
+        supports_5_ghz: Some(!over_2g),
         supports_6_ghz: Some(false),
         mobile_radio: Some(false),
-        ap_frequency: Some(wifi_mhz.unwrap_or(-1)),
         available_channels: Some(AvailableChannels {
             channels: channels.clone(),
         }),

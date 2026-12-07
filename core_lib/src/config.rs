@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static OFFLINE_TRANSFERS: AtomicBool = AtomicBool::new(false);
 static KEEP_WIFI: AtomicBool = AtomicBool::new(false);
 static PREFER_DIRECT: AtomicBool = AtomicBool::new(false);
+static SEND_2G: AtomicBool = AtomicBool::new(false);
 
 /// Transfers without a shared network: accept phones over Bluetooth, then
 /// move the transfer to a Wi-Fi hotspot run by this computer.
@@ -52,4 +53,14 @@ pub fn set_prefer_direct(enabled: bool) {
 
 pub(crate) fn announce_on_network() -> bool {
     !(PREFER_DIRECT.load(Ordering::Relaxed) && bluetooth_enabled())
+}
+
+/// For the next sends: ask the phone for a 2.4 GHz link (when its Wi-Fi is on
+/// a radar channel, see `wifi_radar_channel`).
+pub fn set_send_over_2g(enabled: bool) {
+    SEND_2G.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn send_over_2g() -> bool {
+    SEND_2G.load(Ordering::Relaxed)
 }
