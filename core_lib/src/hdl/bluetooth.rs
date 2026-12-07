@@ -41,6 +41,11 @@ const COPRESENCE_UUID: Uuid = Uuid::from_u128(0x0000fef3_0000_1000_8000_00805f9b
 /// lookup. Any free channel works: the phone reads it from SDP.
 const RFCOMM_CHANNEL: u16 = 23;
 
+/// Phones our agent let pair Just Works for a transfer. Forgotten again once
+/// the transfer is over (see `forget_temporary_pairing`).
+static TEMP_PAIRED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<bluer::Address>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// First 3 bytes of SHA-256("NearbySharing"), as in the mDNS service name.
 const SERVICE_ID_HASH: [u8; 3] = [0xFC, 0x9F, 0x5E];
 
@@ -175,6 +180,7 @@ impl BluetoothServer {
         agent.request_authorization = Some(Box::new(|req| {
             Box::pin(async move {
                 info!("{INNER_NAME}: allowing Just Works pairing (no bonding) from {}", req.device);
+                TEMP_PAIRED.lock().unwrap().insert(req.device);
                 Ok(())
             })
         }));
@@ -333,7 +339,12 @@ impl BluetoothServer {
                         Ok(stream) => {
                             info!("{INNER_NAME}: accepted {addr}");
                             coded_until = coded_until.map(|_| tokio::time::Instant::now() + CODED_FOR);
-                            tokio::spawn(handle_client(stream, addr.to_string(), self.sender.clone()));
+                            let adapter = adapter.clone();
+                            let sender = self.sender.clone();
+                            tokio::spawn(async move {
+                                handle_client(stream, addr.to_string(), sender).await;
+                                forget_temporary_pairing(&adapter, addr).await;
+                            });
                         }
                         Err(e) => error!("{INNER_NAME}: couldn't accept {addr}: {e}"),
                     }
@@ -388,6 +399,29 @@ fn save_adapter_state(alias: &str, discoverable: bool, timeout: u32) {
 fn clear_adapter_state() {
     if let Some(path) = adapter_state_file() {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// To reach us, the phone pairs Just Works (no bonding). BlueZ keeps that
+/// device afterwards, together with the phone's key for its rotating
+/// Bluetooth LE addresses: from then on it shows every new address of the
+/// phone as this one known device, and discovery (which reacts to new
+/// devices) can't find the phone to send to it until BlueZ forgets it.
+/// So forget it once the transfer is over, if our agent paired it and it
+/// isn't a pairing the user made (those are trusted).
+async fn forget_temporary_pairing(adapter: &bluer::Adapter, addr: bluer::Address) {
+    if !TEMP_PAIRED.lock().unwrap().remove(&addr) {
+        return;
+    }
+    let Ok(device) = adapter.device(addr) else {
+        return;
+    };
+    if device.is_trusted().await.unwrap_or(true) {
+        return;
+    }
+    match adapter.remove_device(addr).await {
+        Ok(()) => info!("{INNER_NAME}: forgot the temporary pairing with {addr}"),
+        Err(e) => debug!("{INNER_NAME}: couldn't forget the temporary pairing with {addr}: {e}"),
     }
 }
 
