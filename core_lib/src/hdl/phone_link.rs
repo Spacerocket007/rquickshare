@@ -91,6 +91,16 @@ impl PhoneLink {
             iface: iface.clone(),
             name: name.clone(),
         };
+        // Joining the phone's network replaces the usual one anyway (one
+        // Wi-Fi card, one network). Disconnecting first, on purpose, keeps
+        // NetworkManager from reconnecting to the usual network in the
+        // middle of the join ("the base network connection was
+        // interrupted"): after a manual disconnect it won't auto-connect
+        // that device again until we ask it to. Drop reconnects it, also
+        // when the join fails.
+        info!("PhoneLink: disconnecting {iface} from the usual network for the transfer");
+        let _ = run(&["nmcli", "--wait", "5", "device", "disconnect", &iface]).await;
+
         let mut last_err = anyhow!("not tried");
         // The phone may need a few seconds to start its network.
         for _ in 0..3 {
