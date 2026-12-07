@@ -1028,28 +1028,19 @@ impl InboundRequest {
                     dest.pop();
 
                     loop {
-                        // How name conflict resolution happens in most software,
-                        // lorem.txt
-                        // lorem (1).txt
-                        // ...
+                        // Like most software: lorem.txt, lorem (1).txt, ... Built by hand: with_extension()
+                        // on "app-2.2.4 (1)" would cut at the version's dot
+                        // and give the same name every time, looping forever.
                         let incremented_file_path = {
                             let file_path = PathBuf::from(file.name());
-
-                            let incremented_file_stem = format!(
-                                "{} ({counter})",
-                                file_path
-                                    .file_stem()
-                                    .and_then(|it| it.to_str())
-                                    .expect("Must be UTF-8 since Path is derived from String"),
-                            );
-
-                            let incremented_file_path =
-                                file_path.with_file_name(incremented_file_stem);
-
-                            file_path
-                                .extension()
-                                .map(|it| incremented_file_path.with_extension(it))
-                                .unwrap_or_else(|| incremented_file_path)
+                            let stem = file_path
+                                .file_stem()
+                                .and_then(|it| it.to_str())
+                                .unwrap_or("file");
+                            match file_path.extension().and_then(|it| it.to_str()) {
+                                Some(ext) => PathBuf::from(format!("{stem} ({counter}).{ext}")),
+                                None => PathBuf::from(format!("{stem} ({counter})")),
+                            }
                         };
 
                         dest.push(incremented_file_path);
@@ -1058,6 +1049,14 @@ impl InboundRequest {
                         }
                         dest.pop();
                         counter += 1;
+                        if counter > 10_000 {
+                            let stamp = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_nanos())
+                                .unwrap_or_default();
+                            dest.push(format!("{stamp} {}", file.name()));
+                            break;
+                        }
                     }
 
                     info!("New destination: {:?}", dest);
