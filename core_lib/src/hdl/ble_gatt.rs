@@ -238,6 +238,9 @@ impl BleDiscovery {
         }
 
         let mut last_try: HashMap<Address, Instant> = HashMap::new();
+        // For the log: devices with a fixed address (a phone paired with this
+        // computer shows up like that), at most every 30 s each.
+        let mut last_fixed_log: HashMap<Address, Instant> = HashMap::new();
         let mut last_event = Instant::now();
         let mut check = tokio::time::interval(Duration::from_secs(5));
         loop {
@@ -268,12 +271,30 @@ impl BleDiscovery {
                     last_event = Instant::now();
                     let AdapterEvent::DeviceAdded(addr) = ev else { continue };
                     let Ok(device) = adapter.device(addr) else { continue };
-                    let has_nearby = device
-                        .service_data()
-                        .await
-                        .ok()
-                        .flatten()
+                    let service_data = device.service_data().await.ok().flatten();
+                    let has_nearby = service_data
+                        .as_ref()
                         .is_some_and(|d| d.contains_key(&NEARBY_SERVICE));
+                    // A phone paired with this computer: BlueZ shows all its
+                    // changing addresses as this one fixed address. Log what
+                    // it advertises, to see whether we'd find it.
+                    if !matches!(device.address_type().await, Ok(bluer::AddressType::LeRandom))
+                        && last_fixed_log
+                            .get(&addr)
+                            .is_none_or(|t| t.elapsed() > Duration::from_secs(30))
+                    {
+                        last_fixed_log.insert(addr, Instant::now());
+                        let keys: Vec<String> = service_data
+                            .as_ref()
+                            .map(|d| d.keys().map(|k| k.to_string()).collect())
+                            .unwrap_or_default();
+                        let checked = CHECKED.lock().unwrap().get(&addr).map(|e| e.is_some());
+                        debug!(
+                            "{INNER_NAME}: device with a fixed address {addr}: service data {keys:?}, paired {:?}, rssi {:?}, checked {checked:?}",
+                            device.is_paired().await.ok(),
+                            device.rssi().await.ok().flatten(),
+                        );
+                    }
                     if !has_nearby {
                         continue;
                     }
