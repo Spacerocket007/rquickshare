@@ -102,12 +102,15 @@ impl PhoneLink {
         let _ = run(&["nmcli", "--wait", "5", "device", "disconnect", &iface]).await;
 
         let mut last_err = anyhow!("not tried");
-        // The phone may need a few seconds to start its network.
+        // The phone may need a few seconds to start its network. A search
+        // that hasn't found it after 10 s rarely does (one ran 18 s for
+        // nothing; the next found it in 8), and the phone gives up about
+        // 25 s after its offer: so start a fresh search every 10 s.
         for _ in 0..3 {
             match run(&[
                 "nmcli",
                 "--wait",
-                "20",
+                "10",
                 "connection",
                 "up",
                 "id",
