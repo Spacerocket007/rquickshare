@@ -312,6 +312,7 @@ impl OutboundRequest {
 
     /// Over Bluetooth LE, start the hotspot as soon as the phone has the
     /// introduction: the phone joins while its user reads the request.
+    #[allow(dead_code)]
     async fn start_upgrade(&mut self) -> Result<(), anyhow::Error> {
         if self.bwu_attempted || !self.via_ble {
             return Ok(());
@@ -791,11 +792,6 @@ impl OutboundRequest {
                     true,
                 )
                 .await;
-                // Offer our hotspot while the phone's user reads the
-                // request: the phone joining us is much faster than us
-                // joining the phone (its own network is slow to receive on).
-                // If it offers its network instead, we take that.
-                self.start_upgrade().await?;
             }
             TransferState::SentIntroduction => {
                 debug!("Processing State::SentIntroduction");
@@ -1004,21 +1000,7 @@ impl OutboundRequest {
                     true,
                 )
                 .await;
-                let hosting = self
-                    .bwu
-                    .as_ref()
-                    .is_some_and(|b| b.listener.is_some() && b.new_socket.is_none());
-                if hosting && matches!(self.payload, OutboundPayload::Files(_)) {
-                    // The phone is about to join our hotspot. Send a first bit
-                    // over Bluetooth right away, so it leaves its "waiting for
-                    // sender" state (Samsung shows that as a second prompt).
-                    info!("Waiting for the phone to join our hotspot");
-                    self.prime_chunk = Some(4096);
-                    self.send_accepted().await?;
-                    self.prime_chunk = None;
-                    self.set_link(TransferLink::WaitingForPhone).await;
-                    self.pending_send = true;
-                } else if self.bwu_busy() {
+                if self.bwu_busy() {
                     info!("Waiting for the move to the phone's Wi-Fi to finish");
                     self.pending_send = true;
                 } else if self.via_ble
@@ -1259,7 +1241,14 @@ impl OutboundRequest {
                         break;
                     }
 
-                    let mut buffer = vec![0u8; self.prime_chunk.unwrap_or(512 * 1024)];
+                    // Small blocks: on Bluetooth so Cancel is checked about every second,
+                    // on direct Wi-Fi to test whether the phone acks big blocks slowly.
+                    let on_wifi = matches!(
+                        self.state.transfer_metadata.as_ref().and_then(|t| t.link.as_ref()),
+                        Some(TransferLink::DirectWifi { .. })
+                    );
+                    let chunk = if on_wifi { 64 * 1024 } else { 32 * 1024 };
+                    let mut buffer = vec![0u8; self.prime_chunk.unwrap_or(chunk)];
                     let bytes_read = curr_state.file.as_ref().unwrap().read(&mut buffer)?;
 
                     (
@@ -1379,6 +1368,7 @@ impl OutboundRequest {
     /// Starts a Wi-Fi link the phone can join (RQS_BWU=hotspot: a hotspot
     /// run by NetworkManager; RQS_BWU=host: a Wi-Fi Direct group) and offers
     /// it with UPGRADE_PATH_AVAILABLE.
+    #[allow(dead_code)]
     async fn start_bwu_host(&mut self, hotspot: bool) -> Result<(), anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
             EventType, UpgradePathInfo, upgrade_path_info,
@@ -1659,17 +1649,6 @@ impl OutboundRequest {
         };
         self.phone_plain = path.supports_disabling_encryption();
         info!("BandwidthUpgrade: the phone drops the extra encryption on the fast link: {}", self.phone_plain);
-        // Our hotspot is up but the phone hasn't joined: it wants its own
-        // network instead. Stop ours (that also brings the usual Wi-Fi back)
-        // and join the phone's.
-        if self
-            .bwu
-            .as_ref()
-            .is_some_and(|b| b.listener.is_some() && b.new_socket.is_none())
-        {
-            info!("BandwidthUpgrade: the phone offers its own network instead of joining ours, taking that");
-            self.bwu = None;
-        }
         if self.bwu.is_some() || self.bwu_join.is_some() {
             info!("BandwidthUpgrade: already moving, ignoring another offer");
             return Ok(());
