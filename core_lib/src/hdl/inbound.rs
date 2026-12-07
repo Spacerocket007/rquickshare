@@ -1336,21 +1336,23 @@ impl InboundRequest {
             .ec_p256_public_key
             .ok_or_else(|| anyhow!("Missing required fields"))?;
 
+        // The phone sends each coordinate as a big-endian integer: 33 bytes
+        // when the top bit is set (a leading 0 for the sign), but fewer than
+        // 32 when it starts with zero bytes (about 1 in 128 handshakes).
+        // Exactly 32 bytes each: cut the sign byte, pad the short ones.
+        fn coord32(v: &[u8]) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            let v = &v[v.len().saturating_sub(32)..];
+            out[32 - v.len()..].copy_from_slice(v);
+            out
+        }
         let mut bytes = vec![0x04];
-        // Ensure no more than 32 bytes for the keys
-        if peer_p256_key.x.len() > 32 {
-            bytes.extend_from_slice(&peer_p256_key.x[peer_p256_key.x.len() - 32..]);
-        } else {
-            bytes.extend_from_slice(&peer_p256_key.x);
-        }
-        if peer_p256_key.y.len() > 32 {
-            bytes.extend_from_slice(&peer_p256_key.y[peer_p256_key.y.len() - 32..]);
-        } else {
-            bytes.extend_from_slice(&peer_p256_key.y);
-        }
+        bytes.extend_from_slice(&coord32(&peer_p256_key.x));
+        bytes.extend_from_slice(&coord32(&peer_p256_key.y));
 
         let encoded_point = EncodedPoint::from_bytes(bytes)?;
-        let peer_key = PublicKey::from_encoded_point(&encoded_point).unwrap();
+        let peer_key = Option::<PublicKey>::from(PublicKey::from_encoded_point(&encoded_point))
+            .ok_or_else(|| anyhow!("the phone's key isn't a valid P-256 point"))?;
         let priv_key = self.state.private_key.as_ref().unwrap();
 
         let dhs = diffie_hellman(priv_key.to_nonzero_scalar(), peer_key.as_affine());
