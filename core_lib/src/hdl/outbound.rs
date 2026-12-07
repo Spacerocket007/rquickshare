@@ -420,14 +420,16 @@ impl OutboundRequest {
                     medium_metadata: self.via_ble.then(our_medium_metadata),
                     // What the phone may offer to move the transfer to. With
                     // "Always Use Direct Wi-Fi", not the shared network.
+                    //
+                    // Only a hotspot, not Wi-Fi Direct. Android usually keeps a
+                    // hotspot on the channel its own Wi-Fi uses, so the phone's radio
+                    // stays on one channel. Its Wi-Fi Direct group goes on
+                    // another channel, and the phone then switches back and forth
+                    // between that and its eduroam/home Wi-Fi: about 15x slower.
                     mediums: if self.via_ble && !crate::config::announce_on_network() {
-                        vec![Medium::WifiHotspot.into(), Medium::WifiDirect.into()]
+                        vec![Medium::WifiHotspot.into()]
                     } else if self.via_ble {
-                        vec![
-                            Medium::WifiHotspot.into(),
-                            Medium::WifiDirect.into(),
-                            Medium::WifiLan.into(),
-                        ]
+                        vec![Medium::WifiHotspot.into(), Medium::WifiLan.into()]
                     } else {
                         vec![Medium::WifiLan.into()]
                     },
@@ -2308,7 +2310,7 @@ fn our_medium_metadata() -> location_nearby_connections::MediumMetadata {
         }),
         medium_role: Some(MediumRole {
             support_wifi_direct_group_owner: Some(false),
-            support_wifi_direct_group_client: Some(true),
+            support_wifi_direct_group_client: Some(false),
             support_wifi_hotspot_host: Some(false),
             support_wifi_hotspot_client: Some(true),
             ..Default::default()
