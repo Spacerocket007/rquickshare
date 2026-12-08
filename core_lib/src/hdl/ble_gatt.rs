@@ -97,6 +97,26 @@ pub(crate) fn abort_connect() {
 
 static FAIL_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// When each address was last heard advertising (while discovery runs).
+/// Phones move to a new address often (every time Quick Share changes mode,
+/// e.g. when a transfer ends): connecting to one they left gets no answer,
+/// because Bluetooth waits for an advertisement from it first, for 8 s.
+static LAST_SEEN: Lazy<Mutex<HashMap<Address, Instant>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Discovery is running, so `LAST_SEEN` is current.
+static DISCOVERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Heard advertising this recently: still there.
+const FRESH: Duration = Duration::from_secs(3);
+
+fn seen_within(addr: &Address, within: Duration) -> bool {
+    LAST_SEEN
+        .lock()
+        .unwrap()
+        .get(addr)
+        .is_some_and(|t| t.elapsed() < within)
+}
+
 /// The broadcast header seen last at each address (see `parse_header`).
 static HEADERS: Lazy<Mutex<HashMap<Address, Header>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
@@ -147,6 +167,15 @@ impl BleDiscovery {
         FAIL_STREAK.store(0, std::sync::atomic::Ordering::SeqCst);
         let mut events = adapter.discover_devices_with_changes().await?;
         info!("{INNER_NAME}: looking for phones over Bluetooth LE");
+        DISCOVERING.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Cleared however this returns.
+        struct Discovering;
+        impl Drop for Discovering {
+            fn drop(&mut self) {
+                DISCOVERING.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _discovering = Discovering;
 
         // Reads happen one at a time, in their own task, so scanning goes on.
         // Candidates to read: address -> (header lists Quick Share, signal
@@ -158,6 +187,9 @@ impl BleDiscovery {
         let sender = self.sender.clone();
         let reader_ctk = ctk.clone();
         let reader = tokio::spawn(async move {
+            let mut scanning_since = Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now);
             loop {
                 // Finishes the attempt in progress before stopping: dropping
                 // it halfway leaves Bluetooth stuck on a pending connection.
@@ -170,9 +202,23 @@ impl BleDiscovery {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
                 }
+                // Bluetooth stops scanning while it connects: after a read,
+                // let it hear who is still there before choosing.
+                if scanning_since.elapsed() < Duration::from_millis(1500) {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    continue;
+                }
                 let next = {
                     let mut c = reader_candidates.lock().unwrap();
-                    let best = c.iter().max_by_key(|(_, r)| **r).map(|(a, _)| *a);
+                    // Not heard for a minute: gone. Not heard for a few
+                    // seconds: most likely moved to another address (it
+                    // stays listed in case it advertises here again).
+                    c.retain(|a, _| seen_within(a, Duration::from_secs(60)));
+                    let best = c
+                        .iter()
+                        .filter(|(a, _)| seen_within(a, FRESH))
+                        .max_by_key(|(_, r)| **r)
+                        .map(|(a, _)| *a);
                     if let Some(a) = best {
                         c.remove(&a);
                     }
@@ -239,6 +285,7 @@ impl BleDiscovery {
                 // the device so BlueZ holds nothing for it.
                 let _ = disconnect(&reader_adapter, addr).await;
                 let _ = forget(&reader_adapter, addr).await;
+                scanning_since = Instant::now();
             }
         });
 
@@ -268,6 +315,10 @@ impl BleDiscovery {
                     break;
                 }
                 _ = check.tick() => {
+                    LAST_SEEN
+                        .lock()
+                        .unwrap()
+                        .retain(|_, t| t.elapsed() < Duration::from_secs(120));
                     let streak = FAIL_STREAK.load(std::sync::atomic::Ordering::SeqCst);
                     let quiet = last_event.elapsed() > Duration::from_secs(20);
                     if (streak >= 3 || quiet) && !super::sending() {
@@ -288,6 +339,7 @@ impl BleDiscovery {
                     let Some(ev) = ev else { break };
                     last_event = Instant::now();
                     let AdapterEvent::DeviceAdded(addr) = ev else { continue };
+                    LAST_SEEN.lock().unwrap().insert(addr, Instant::now());
                     let Ok(device) = adapter.device(addr) else { continue };
                     let service_data = device.service_data().await.ok().flatten();
                     let has_nearby = service_data
@@ -661,7 +713,8 @@ pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let next = CHECKED
+        // This phone's addresses Bluetooth still knows, newest first.
+        let mine: Vec<(Address, Instant)> = CHECKED
             .lock()
             .unwrap()
             .iter()
@@ -672,11 +725,33 @@ pub async fn connect(endpoint_id: &str) -> Result<DuplexStream, anyhow::Error> {
                     .filter(|f| f.found_at.elapsed() < Duration::from_secs(90))
                     .map(|f| (*a, f.found_at))
             })
-            // A fresh address gets two tries: the first can hit discovery's
-            // connection just as it closes. An older one most likely changed
-            // already: one try, then look for the new one.
+            .collect();
+        let discovering = DISCOVERING.load(std::sync::atomic::Ordering::SeqCst);
+        let mut usable = Vec::new();
+        for (a, t) in mine {
+            // While discovery runs it hears the phone's current address: one
+            // it hasn't heard for a few seconds was left (connecting would
+            // wait 8 s for nothing). Still connected from discovery counts
+            // (a connected phone may stop advertising that address).
+            // (Not held across the await below.)
+            let in_use = IN_USE.lock().unwrap().contains(&a);
+            let current = !discovering
+                || seen_within(&a, Duration::from_secs(5))
+                || in_use
+                || match adapter.device(a) {
+                    Ok(d) => d.is_connected().await.unwrap_or(false),
+                    Err(_) => false,
+                };
+            if current {
+                usable.push((a, t));
+            }
+        }
+        let next = usable
+            .into_iter()
+            // A fresh address gets a few tries: the first can hit
+            // discovery's connection just as it closes. An older one most
+            // likely changed already: one try, then look for the new one.
             .filter(|(a, t)| {
-                // Seen advertising lately: worth a few tries. Older: one.
                 let limit = if t.elapsed() < KEEP_CONNECTED { 3 } else { 1 };
                 tries.get(a).copied().unwrap_or(0) < limit
                     && wait_until.get(a).is_none_or(|w| Instant::now() >= *w)
