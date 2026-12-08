@@ -41,8 +41,10 @@ use crate::securemessage::{
     EcP256PublicKey, EncScheme, GenericPublicKey, Header, HeaderAndBody, PublicKeyType,
     SecureMessage, SigScheme,
 };
+use crate::sharing_nearby::wifi_credentials_metadata::SecurityType;
 use crate::sharing_nearby::{
-    FileMetadata, IntroductionFrame, TextMetadata, file_metadata, paired_key_result_frame,
+    FileMetadata, IntroductionFrame, TextMetadata, WifiCredentials, WifiCredentialsMetadata,
+    file_metadata, paired_key_result_frame,
 };
 use crate::utils::{
     DeviceType, RemoteDeviceInfo, create_text_preview, encode_point, gen_ecdsa_keypair, gen_random,
@@ -131,6 +133,19 @@ impl OutboundRequest {
         via_ble: bool,
     ) -> Self {
         let receiver = sender.subscribe();
+        // Experiment: share a Wi-Fi network instead of the files, to see
+        // whether the phone then uses it as its main connection
+        // (RQS_SHARE_WIFI="network name|password").
+        let payload = match (payload, std::env::var("RQS_SHARE_WIFI")) {
+            (OutboundPayload::Files(_), Ok(v)) if v.contains('|') => {
+                info!("Experiment: sharing the Wi-Fi network from RQS_SHARE_WIFI instead of the files");
+                OutboundPayload::Text {
+                    text: v,
+                    text_type: TextPayloadType::Wifi,
+                }
+            }
+            (p, _) => p,
+        };
 
         let transfer_metadata = match &payload {
             OutboundPayload::Files(files) => TransferMetadata {
@@ -855,6 +870,7 @@ impl OutboundRequest {
 
         let mut file_metadata: Vec<FileMetadata> = vec![];
         let mut text_metadata: Vec<TextMetadata> = vec![];
+        let mut wifi_credentials_metadata: Vec<WifiCredentialsMetadata> = vec![];
         let mut transferred_files: HashMap<i64, InternalFileInfo> = HashMap::new();
         let mut total_to_send: u64 = 0;
         let mut text_payload_info: Option<TextPayloadInfo> = None;
@@ -925,6 +941,28 @@ impl OutboundRequest {
                     total_to_send += fmetadata.size();
                 }
             }
+            OutboundPayload::Text {
+                text,
+                text_type: TextPayloadType::Wifi,
+            } => {
+                // "network name|password": the name goes in the
+                // introduction, the password follows once accepted.
+                let ssid = text.split_once('|').map_or(text.as_str(), |(s, _)| s);
+                let payload_id = rand::rng().random::<i64>();
+                total_to_send = wifi_credentials_bytes(text).len() as u64;
+                text_payload_info = Some(TextPayloadInfo::Wifi((
+                    payload_id,
+                    ssid.to_string(),
+                    SecurityType::WpaPsk,
+                )));
+                wifi_credentials_metadata.push(WifiCredentialsMetadata {
+                    ssid: Some(ssid.to_string()),
+                    security_type: Some(SecurityType::WpaPsk.into()),
+                    payload_id: Some(payload_id),
+                    id: Some(payload_id),
+                });
+                info!("Wi-Fi network to share: {ssid}");
+            }
             OutboundPayload::Text { text, text_type } => {
                 let payload_id = rand::rng().random::<i64>();
                 let text_bytes = text.as_bytes();
@@ -963,17 +1001,11 @@ impl OutboundRequest {
         )
         .await;
 
-        let intro_frame = if text_metadata.is_empty() {
-            IntroductionFrame {
-                file_metadata,
-                ..Default::default()
-            }
-        } else {
-            IntroductionFrame {
-                file_metadata,
-                text_metadata,
-                ..Default::default()
-            }
+        let intro_frame = IntroductionFrame {
+            file_metadata,
+            text_metadata,
+            wifi_credentials_metadata,
+            ..Default::default()
         };
 
         let introduction = sharing_nearby::Frame {
@@ -1070,8 +1102,16 @@ impl OutboundRequest {
         if let Some(ref text_payload_info) = self.state.text_payload {
             let payload_id = text_payload_info.get_i64_value();
 
-            if let OutboundPayload::Text { ref text, .. } = self.payload {
-                let text_bytes = text.as_bytes().to_vec();
+            if let OutboundPayload::Text {
+                ref text,
+                ref text_type,
+            } = self.payload
+            {
+                let text_bytes = if *text_type == TextPayloadType::Wifi {
+                    wifi_credentials_bytes(text)
+                } else {
+                    text.as_bytes().to_vec()
+                };
                 let text_len = text_bytes.len() as i64;
 
                 info!("Sending text payload, size: {}", text_len);
@@ -2311,6 +2351,17 @@ const CHANNELS_2_4: [i32; 11] = [
 /// (phone makers don't allow it there), so its radio switches between its
 /// Wi-Fi and the transfer: much slower. Laptop and phone are usually on the
 /// same network, so the laptop's channel is a good guess for the phone's.
+/// The password part of a shared Wi-Fi network ("name|password"), as the
+/// phone expects it after the introduction.
+fn wifi_credentials_bytes(text: &str) -> Vec<u8> {
+    let password = text.split_once('|').map_or("", |(_, p)| p);
+    WifiCredentials {
+        password: Some(password.to_string()),
+        hidden_ssid: Some(false),
+    }
+    .encode_to_vec()
+}
+
 pub async fn wifi_radar_channel() -> Option<(i32, String)> {
     let iface = super::wifi_direct::wireless_iface()?;
     let out = super::wifi_direct::run(&[
