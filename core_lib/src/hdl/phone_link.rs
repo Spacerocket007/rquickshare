@@ -106,7 +106,7 @@ impl PhoneLink {
         // that hasn't found it after 10 s rarely does (one ran 18 s for
         // nothing; the next found it in 8), and the phone gives up about
         // 25 s after its offer: so start a fresh search every 10 s.
-        for _ in 0..3 {
+        for attempt in 1..=3 {
             match run(&[
                 "nmcli",
                 "--wait",
@@ -123,6 +123,10 @@ impl PhoneLink {
                     return Ok(link);
                 }
                 Err(e) => {
+                    // Why NetworkManager couldn't join: needed to tell a
+                    // phone that never started its network from one we
+                    // couldn't see or that refused us.
+                    warn!("PhoneLink: try {attempt} didn't get onto {ssid}: {e}");
                     last_err = e;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }

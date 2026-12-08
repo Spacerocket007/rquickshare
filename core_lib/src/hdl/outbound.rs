@@ -368,6 +368,15 @@ impl OutboundRequest {
             TransferState::SentUkeyClientFinish => {
                 debug!("Handling State::SentUkeyClientFinish frame");
                 let frame = location_nearby_connections::OfflineFrame::decode(&*frame_data)?;
+                // The phone may send a KeepAlive while it gets its answer
+                // ready (seen after 5 s): answer it and keep waiting.
+                if frame.v1.as_ref().is_some_and(|v| {
+                    v.r#type() == location_nearby_connections::v1_frame::FrameType::KeepAlive
+                }) {
+                    debug!("KeepAlive while waiting for the connection response");
+                    self.send_keepalive(true).await?;
+                    return Ok(());
+                }
                 self.process_connection_response(&frame).await?;
 
                 // Advance current state
