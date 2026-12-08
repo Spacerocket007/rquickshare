@@ -103,12 +103,52 @@ pub struct PacketWifi {
     hotspot: Hotspot,
 }
 
+/// Packet's own Wi-Fi while it's up, as a send describes it to the phone:
+/// the phone then moves the transfer onto it (Wi-Fi LAN), which works in
+/// the background, unlike a connection the phone has to take there first.
+#[derive(Clone, Debug)]
+pub(crate) struct PacketWifiInfo {
+    pub bssid: String,
+    pub ip: [u8; 4],
+    pub mhz: i32,
+}
+
+static PACKET_WIFI_INFO: std::sync::Mutex<Option<PacketWifiInfo>> = std::sync::Mutex::new(None);
+
+/// Set while Packet's own Wi-Fi is up.
+pub(crate) fn packet_wifi_info() -> Option<PacketWifiInfo> {
+    PACKET_WIFI_INFO.lock().ok().and_then(|info| info.clone())
+}
+
+impl Drop for PacketWifi {
+    fn drop(&mut self) {
+        if let Ok(mut info) = PACKET_WIFI_INFO.lock() {
+            *info = None;
+        }
+    }
+}
+
 impl PacketWifi {
     /// `ssid`: letters, digits and "-", up to 32. `password`: 8 to 63 letters
     /// and digits (what the helper accepts).
     pub async fn start(ssid: &str, password: &str) -> Result<Self, anyhow::Error> {
         settle_wifi().await;
         let hotspot = Hotspot::start_with(ssid.to_string(), password.to_string(), "fast").await?;
+        let bssid = std::fs::read_to_string(format!("/sys/class/net/{}/address", hotspot.iface))
+            .map(|a| a.trim().to_string())
+            .unwrap_or_default();
+        let ip = hotspot
+            .gateway
+            .parse::<std::net::Ipv4Addr>()
+            .map(|a| a.octets())
+            .unwrap_or([0; 4]);
+        if let Ok(mut info) = PACKET_WIFI_INFO.lock() {
+            *info = Some(PacketWifiInfo {
+                bssid,
+                ip,
+                mhz: hotspot.frequency,
+            });
+        }
         Ok(Self { hotspot })
     }
 

@@ -417,6 +417,12 @@ impl OutboundRequest {
     pub async fn send_connection_request(&mut self) -> Result<(), anyhow::Error> {
         let device_name = DEVICE_NAME.read().unwrap().clone();
         let over_2g = crate::config::send_over_2g();
+        let packet_wifi = super::hotspot::packet_wifi_info();
+        if self.via_ble {
+            if let Some(w) = &packet_wifi {
+                info!("ConnectionRequest: asking the phone to move to Packet's Wi-Fi ({}, {} MHz)", w.bssid, w.mhz);
+            }
+        }
         let request = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
             v1: Some(location_nearby_connections::V1Frame {
@@ -436,10 +442,15 @@ impl OutboundRequest {
                     // Over Bluetooth LE, tell the phone what our Wi-Fi can do:
                     // without it the phone assumes 2.4 GHz only and starts its
                     // network there (a few MB/s instead of tens).
-                    medium_metadata: self.via_ble.then(|| our_medium_metadata(over_2g)),
+                    medium_metadata: self
+                        .via_ble
+                        .then(|| our_medium_metadata(over_2g, packet_wifi.as_ref())),
                     // What the phone may offer to move the transfer to. With
-                    // "Always Use Direct Wi-Fi", not the shared network.
-                    mediums: if self.via_ble && !crate::config::announce_on_network() {
+                    // "Always Use Direct Wi-Fi", not the shared network. With
+                    // the phone on Packet's own Wi-Fi: only that network.
+                    mediums: if self.via_ble && packet_wifi.is_some() {
+                        vec![Medium::WifiLan.into()]
+                    } else if self.via_ble && !crate::config::announce_on_network() {
                         vec![Medium::WifiHotspot.into(), Medium::WifiDirect.into()]
                     } else if self.via_ble {
                         vec![
@@ -2471,7 +2482,10 @@ pub async fn wifi_radar_channel() -> Option<(i32, String)> {
 
 /// `over_2g`: tell the phone we only do 2.4 GHz, so it puts the transfer
 /// there (the other band from its radar-channel Wi-Fi: no switching).
-fn our_medium_metadata(over_2g: bool) -> location_nearby_connections::MediumMetadata {
+fn our_medium_metadata(
+    over_2g: bool,
+    lan: Option<&super::hotspot::PacketWifiInfo>,
+) -> location_nearby_connections::MediumMetadata {
     let channels = if over_2g {
         CHANNELS_2_4.to_vec()
     } else {
@@ -2500,6 +2514,10 @@ fn our_medium_metadata(over_2g: bool) -> location_nearby_connections::MediumMeta
             ..Default::default()
         }),
         supported_wifi_direct_auth_types: vec![WifiDirectAuthType::WifiDirectWithPassword.into()],
+        // On Packet's own Wi-Fi: the network we share with the phone.
+        bssid: lan.map(|l| l.bssid.clone()),
+        ip_address: lan.map(|l| l.ip.to_vec()),
+        ap_frequency: lan.map(|l| l.mhz),
         ..Default::default()
     }
 }
