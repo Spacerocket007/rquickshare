@@ -2304,25 +2304,26 @@ const CHANNELS_2_4: [i32; 11] = [
     2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
 ];
 
-/// The laptop's Wi-Fi frequency (MHz) if it's on a radar (DFS) channel.
+/// The laptop's Wi-Fi frequency (MHz) and network name, if it's on a radar
+/// (DFS) channel.
 ///
 /// A phone on such a network can't put its direct link on the same channel
 /// (phone makers don't allow it there), so its radio switches between its
 /// Wi-Fi and the transfer: much slower. Laptop and phone are usually on the
 /// same network, so the laptop's channel is a good guess for the phone's.
-pub async fn wifi_radar_channel() -> Option<i32> {
+pub async fn wifi_radar_channel() -> Option<(i32, String)> {
     let iface = super::wifi_direct::wireless_iface()?;
     let out = super::wifi_direct::run(&[
-        "nmcli", "-t", "-f", "IN-USE,FREQ", "device", "wifi", "list", "--rescan", "no", "ifname",
-        &iface,
+        "nmcli", "-t", "-f", "IN-USE,FREQ,SSID", "device", "wifi", "list", "--rescan", "no",
+        "ifname", &iface,
     ])
     .await
     .ok()?;
-    let mhz: i32 = out
-        .lines()
-        .find_map(|l| l.strip_prefix("*:"))
-        .and_then(|f| f.split_whitespace().next()?.parse().ok())?;
-    (5250..=5730).contains(&mhz).then_some(mhz)
+    // "*:5560 MHz:eduroam", with ":" and "\" in the name escaped by "\".
+    let (freq, ssid) = out.lines().find_map(|l| l.strip_prefix("*:")?.split_once(':'))?;
+    let mhz: i32 = freq.split_whitespace().next()?.parse().ok()?;
+    let ssid = ssid.replace("\\:", ":").replace("\\\\", "\\");
+    (5250..=5730).contains(&mhz).then_some((mhz, ssid))
 }
 
 /// `over_2g`: tell the phone we only do 2.4 GHz, so it puts the transfer
