@@ -26,12 +26,27 @@ pub(super) struct PhoneLink {
 
 /// Removes every profile an earlier join left behind (a crash, or a join
 /// still running for a transfer that was cancelled).
-async fn delete_old_profiles() {
+/// Returns how many there were.
+pub(super) async fn delete_old_profiles() -> usize {
     let Ok(out) = run(&["nmcli", "-t", "-f", "NAME", "connection", "show"]).await else {
-        return;
+        return 0;
     };
+    let mut n = 0;
     for name in out.lines().filter(|l| l.starts_with(CONNECTION_PREFIX)) {
         let _ = run(&["nmcli", "connection", "delete", "id", name]).await;
+        n += 1;
+    }
+    n
+}
+
+/// After a crash: off any phone's network, and back on the usual one.
+pub(super) async fn leave_leftover() {
+    if delete_old_profiles().await == 0 {
+        return;
+    }
+    info!("PhoneLink: a previous run left the computer on a phone's network, leaving it");
+    if let Some(iface) = wireless_iface() {
+        let _ = run(&["nmcli", "--wait", "0", "device", "connect", &iface]).await;
     }
 }
 

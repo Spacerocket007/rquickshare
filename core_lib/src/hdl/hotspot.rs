@@ -215,6 +215,19 @@ fn same_net(ip: &str, gateway: &str) -> bool {
     }
 }
 
+/// A previous run that ended without stopping its hotspot (a crash) leaves
+/// the hotspot on and the computer's own Wi-Fi paused: stop it, which also
+/// brings that Wi-Fi back. Only at startup, when no transfer can be using it.
+pub(super) async fn stop_leftover() {
+    if !std::path::Path::new("/sys/class/net/pkt0").exists() {
+        return;
+    }
+    info!("Hotspot: a previous run left it on, stopping it");
+    if let Err(e) = run(&["pkexec", HELPER, "stop"]).await {
+        warn!("Hotspot: couldn't stop the leftover hotspot: {e}");
+    }
+}
+
 /// Waits (up to 15 s) while the computer's Wi-Fi is still connecting, e.g.
 /// going back to its usual network right after a send left the phone's. The
 /// helper pauses a connected Wi-Fi and brings it back afterwards, but can't

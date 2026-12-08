@@ -48,6 +48,14 @@ mod inbound;
 pub use inbound::*;
 mod hotspot;
 pub use hotspot::PacketWifi;
+
+/// Undoes what a previous run that crashed may have left: Packet's hotspot
+/// on (the computer's own Wi-Fi paused), or the computer still on a phone's
+/// network. Call once at startup.
+pub async fn clean_up_previous_run() {
+    hotspot::stop_leftover().await;
+    phone_link::leave_leftover().await;
+}
 mod phone_link;
 mod wifi_direct;
 
