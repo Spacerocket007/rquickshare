@@ -97,6 +97,22 @@ pub(crate) fn abort_connect() {
 
 static FAIL_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The broadcast header seen last at each address (see `parse_header`).
+static HEADERS: Lazy<Mutex<HashMap<Address, Header>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Phones by the advertisement hash in their header: when a phone moves to a
+/// new address and broadcasts the same advertisement, it's recognized
+/// without connecting to it again.
+static KNOWN_ADS: Lazy<Mutex<HashMap<[u8; 4], FoundPhone>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Whether the header's service filter can be trusted to skip devices that
+/// don't offer Quick Share: unknown until a phone was found whose header
+/// lists it (trusted), never if one was found whose header didn't (broken).
+static FILTER_TRUST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const FILTER_TRUSTED: u8 = 1;
+const FILTER_BROKEN: u8 = 2;
+
 /// How long a phone's connection from discovery is kept open, so tapping it
 /// doesn't need a new connection (its address changes every few seconds).
 const KEEP_CONNECTED: Duration = Duration::from_secs(45);
@@ -133,9 +149,10 @@ impl BleDiscovery {
         info!("{INNER_NAME}: looking for phones over Bluetooth LE");
 
         // Reads happen one at a time, in their own task, so scanning goes on.
-        // Candidates to read: address -> signal strength. The strongest (most
-        // likely the user's own phone, next to the laptop) goes first.
-        let candidates: std::sync::Arc<Mutex<HashMap<Address, i16>>> = Default::default();
+        // Candidates to read: address -> (header lists Quick Share, signal
+        // strength). Likely Quick Share devices first, then the strongest
+        // (most likely the user's own phone, next to the laptop).
+        let candidates: std::sync::Arc<Mutex<HashMap<Address, (bool, i16)>>> = Default::default();
         let reader_candidates = candidates.clone();
         let reader_adapter = adapter.clone();
         let sender = self.sender.clone();
@@ -189,6 +206,7 @@ impl BleDiscovery {
                                 started.elapsed().as_secs_f32()
                             );
                             announce(&sender, addr, f);
+                            learn_header(addr, f);
                         } else {
                             debug!("{INNER_NAME}: {addr} isn't a Quick Share device");
                         }
@@ -275,6 +293,10 @@ impl BleDiscovery {
                     let has_nearby = service_data
                         .as_ref()
                         .is_some_and(|d| d.contains_key(&NEARBY_SERVICE));
+                    let header = service_data
+                        .as_ref()
+                        .and_then(|d| d.get(&NEARBY_SERVICE))
+                        .and_then(|b| parse_header(b));
                     // A phone paired with this computer: BlueZ shows all its
                     // changing addresses as this one fixed address. Log what
                     // it advertises, to see whether we'd find it.
@@ -292,9 +314,11 @@ impl BleDiscovery {
                             .unwrap_or_default();
                         let checked = CHECKED.lock().unwrap().get(&addr).map(|e| e.is_some());
                         debug!(
-                            "{INNER_NAME}: device with a fixed address {addr}: service data {keys:?}, paired {:?}, rssi {:?}, checked {checked:?}",
+                            "{INNER_NAME}: device with a fixed address {addr}: service data {keys:?}, paired {:?}, rssi {:?}, checked {checked:?}, header lists Quick Share {:?}, psm {:?}",
                             device.is_paired().await.ok(),
                             device.rssi().await.ok().flatten(),
+                            header.as_ref().map(|h| h.quick_share),
+                            header.as_ref().and_then(|h| h.psm),
                         );
                     }
                     if !has_nearby {
@@ -307,6 +331,28 @@ impl BleDiscovery {
                     // (someone else's, usually). Leave those alone.
                     if !le_random {
                         continue;
+                    }
+                    let mut likely = true;
+                    if let Some(h) = &header {
+                        HEADERS.lock().unwrap().insert(addr, h.clone());
+                        let new_addr = !CHECKED.lock().unwrap().contains_key(&addr);
+                        let known = KNOWN_ADS.lock().unwrap().get(&h.hash).cloned();
+                        if let (true, Some(mut phone)) = (new_addr, known) {
+                            phone.found_at = Instant::now();
+                            info!(
+                                "{INNER_NAME}: {} ({}) at {addr}, recognized by its advertisement",
+                                phone.name, phone.endpoint_id
+                            );
+                            CHECKED.lock().unwrap().insert(addr, Some(phone.clone()));
+                            announce(&self.sender, addr, &phone);
+                            continue;
+                        }
+                        if h.quick_share == Some(false) {
+                            if FILTER_TRUST.load(std::sync::atomic::Ordering::SeqCst) == FILTER_TRUSTED {
+                                continue;
+                            }
+                            likely = false;
+                        }
                     }
                     {
                         let mut checked = CHECKED.lock().unwrap();
@@ -339,7 +385,7 @@ impl BleDiscovery {
                     candidates
                         .lock()
                         .unwrap()
-                        .insert(addr, rssi.unwrap_or(MIN_RSSI));
+                        .insert(addr, (likely, rssi.unwrap_or(MIN_RSSI)));
                 }
             }
         }
@@ -856,11 +902,190 @@ async fn pump<S: futures::Stream<Item = Vec<u8>> + Unpin>(
     }
 }
 
-/// For logs: the base64 header a phone broadcasts under 0xFEF3.
-#[allow(dead_code)]
-fn decode_header(service_data: &[u8]) -> Option<Vec<u8>> {
-    let s = std::str::from_utf8(service_data).ok()?;
-    base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(s.trim_end_matches('='))
-        .ok()
+/// The short header a phone broadcasts under 0xFEF3 (Nearby's BLE v2,
+/// connections/implementation/mediums/ble/ble_advertisement_header.cc):
+/// 1 byte version (3 bits, 2), extended flag, slot count; 10 bytes bloom
+/// filter of the service IDs it offers; 4 bytes hash of its advertisement;
+/// optionally 2 bytes L2CAP PSM. Sent raw or as web-safe base64.
+#[derive(Clone)]
+struct Header {
+    /// Whether the bloom filter may contain Quick Share. None for an empty
+    /// filter, which says nothing.
+    quick_share: Option<bool>,
+    hash: [u8; 4],
+    psm: Option<u16>,
+}
+
+fn parse_header(data: &[u8]) -> Option<Header> {
+    let valid = |b: &[u8]| (b.len() == 15 || b.len() == 17) && b[0] >> 5 == 2;
+    let mut bytes = None;
+    if let Ok(text) = std::str::from_utf8(data) {
+        let text = text.trim_end_matches('=');
+        bytes = [
+            base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            base64::engine::general_purpose::STANDARD_NO_PAD,
+        ]
+        .iter()
+        .filter_map(|e| e.decode(text).ok())
+        .find(|b| valid(b.as_slice()));
+    }
+    let b = match bytes {
+        Some(b) => b,
+        None if valid(data) => data.to_vec(),
+        None => return None,
+    };
+    let bloom = &b[1..11];
+    Some(Header {
+        quick_share: bloom
+            .iter()
+            .any(|x| *x != 0)
+            .then(|| bloom_may_contain(bloom, "NearbySharing")),
+        hash: b[11..15].try_into().ok()?,
+        psm: (b.len() == 17).then(|| u16::from_be_bytes([b[15], b[16]])),
+    })
+}
+
+/// Nearby's BloomFilter::PossiblyContains (mediums/ble/bloom_filter.cc): 5
+/// positions from the low 64 bits of MurmurHash3_x64_128(s, seed 0), as
+/// hash1 + i * hash2 (i = 1..5) on 32 bits, negatives bit-flipped; bit n is
+/// bit n % 8 of byte n / 8.
+fn bloom_may_contain(bloom: &[u8], s: &str) -> bool {
+    let (h, _) = murmur3_x64_128(s.as_bytes(), 0);
+    let (hash1, hash2) = (h as u32, (h >> 32) as u32);
+    let bits = bloom.len() * 8;
+    (1..=5u32).all(|i| {
+        let mut c = hash1.wrapping_add(i.wrapping_mul(hash2)) as i32;
+        if c < 0 {
+            c = !c;
+        }
+        let n = c as usize % bits;
+        bloom[n / 8] >> (n % 8) & 1 == 1
+    })
+}
+
+fn murmur3_x64_128(data: &[u8], seed: u32) -> (u64, u64) {
+    const C1: u64 = 0x87c37b91114253d5;
+    const C2: u64 = 0x4cf5ad432745937f;
+    fn fmix(mut k: u64) -> u64 {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xff51afd7ed558ccd);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
+        k ^ (k >> 33)
+    }
+    let (mut h1, mut h2) = (seed as u64, seed as u64);
+    let mut chunks = data.chunks_exact(16);
+    for b in &mut chunks {
+        let k1 = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let k2 = u64::from_le_bytes(b[8..].try_into().unwrap());
+        h1 ^= k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+        h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dce729);
+        h2 ^= k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+        h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x38495ab5);
+    }
+    let tail = chunks.remainder();
+    let (mut k1, mut k2) = (0u64, 0u64);
+    for (i, &b) in tail.iter().enumerate() {
+        if i < 8 {
+            k1 ^= (b as u64) << (8 * i);
+        } else {
+            k2 ^= (b as u64) << (8 * (i - 8));
+        }
+    }
+    if tail.len() > 8 {
+        h2 ^= k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+    }
+    if !tail.is_empty() {
+        h1 ^= k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+    }
+    h1 ^= data.len() as u64;
+    h2 ^= data.len() as u64;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    h1 = fmix(h1);
+    h2 = fmix(h2);
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    (h1, h2)
+}
+
+/// A phone was read at `addr`: remember its advertisement hash, and check
+/// the header's service filter against what was read.
+fn learn_header(addr: Address, phone: &FoundPhone) {
+    let Some(h) = HEADERS.lock().unwrap().get(&addr).cloned() else {
+        return;
+    };
+    let mut known = KNOWN_ADS.lock().unwrap();
+    known.retain(|_, p| p.found_at.elapsed() < Duration::from_secs(30 * 60));
+    known.insert(h.hash, phone.clone());
+    drop(known);
+    debug!(
+        "{INNER_NAME}: {addr} header: lists Quick Share {:?}, advertisement {}, psm {:?}",
+        h.quick_share,
+        hex::encode(h.hash),
+        h.psm
+    );
+    match h.quick_share {
+        Some(true) => {
+            let _ = FILTER_TRUST.compare_exchange(
+                0,
+                FILTER_TRUSTED,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+        Some(false) => {
+            if FILTER_TRUST.swap(FILTER_BROKEN, std::sync::atomic::Ordering::SeqCst) != FILTER_BROKEN {
+                warn!("{INNER_NAME}: {addr} offers Quick Share but its header doesn't list it: reading every device from now on");
+            }
+        }
+        None => {}
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn murmur3_known_values() {
+        // mmh3.hash64("foo") and mmh3.hash128("hello") / ("foo", 42).
+        let (a, b) = murmur3_x64_128(b"foo", 0);
+        assert_eq!((a as i64, b as i64), (-2129773440516405919, 9128664383759220103));
+        let (a, b) = murmur3_x64_128(b"hello", 0);
+        assert_eq!(((b as u128) << 64) | a as u128, 121118445609844952839898260755277781762);
+        let (a, b) = murmur3_x64_128(b"foo", 42);
+        assert_eq!(((b as u128) << 64) | a as u128, 215966891540331383248189432718888555506);
+    }
+
+    #[test]
+    fn header_round_trip() {
+        // Build a header like a phone does: Quick Share plus a random ID.
+        let mut bloom = [0u8; 10];
+        for s in ["NearbySharing", "x7Qz"] {
+            let (h, _) = murmur3_x64_128(s.as_bytes(), 0);
+            let (h1, h2) = (h as u32, (h >> 32) as u32);
+            for i in 1..=5u32 {
+                let mut c = h1.wrapping_add(i.wrapping_mul(h2)) as i32;
+                if c < 0 {
+                    c = !c;
+                }
+                let n = c as usize % 80;
+                bloom[n / 8] |= 1 << (n % 8);
+            }
+        }
+        let mut raw = vec![0x41];
+        raw.extend_from_slice(&bloom);
+        raw.extend_from_slice(&[1, 2, 3, 4, 0x00, 0x81]);
+        let h = parse_header(&raw).unwrap();
+        assert_eq!(h.quick_share, Some(true));
+        assert_eq!(h.hash, [1, 2, 3, 4]);
+        assert_eq!(h.psm, Some(0x81));
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
+        assert_eq!(parse_header(b64.as_bytes()).unwrap().quick_share, Some(true));
+        let mut other = vec![0x41];
+        other.extend_from_slice(&[0x01; 10]);
+        other.extend_from_slice(&[0; 4]);
+        assert_ne!(parse_header(&other).unwrap().quick_share, None);
+    }
 }
