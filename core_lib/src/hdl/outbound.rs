@@ -276,14 +276,7 @@ impl OutboundRequest {
                             debug!("outbound: got: {:?}", channel_msg);
                             match action {
                                 TransferAction::TransferCancel => {
-                                    self.update_state(
-                                        |e| {
-                                            e.state = TransferState::Cancelled;
-                                        },
-                                        true,
-                                    ).await;
-                                    self.disconnection().await?;
-                                    return Err(anyhow!(crate::errors::AppError::NotAnError));
+                                    return self.cancelled().await;
                                 },
                                 _ => {}
                             }
@@ -1179,7 +1172,7 @@ impl OutboundRequest {
         let mut ids_iter = ids.into_iter();
 
         // Loop through all files
-        'send_all_files: loop {
+        loop {
             let current = match ids_iter.next() {
                 Some(i) => i,
                 None => {
@@ -1217,15 +1210,7 @@ impl OutboundRequest {
                                 debug!("outbound: got: {:?}", channel_msg);
                                 match action {
                                     TransferAction::TransferCancel => {
-                                        self.update_state(
-                                            |e| {
-                                                e.state = TransferState::Cancelled;
-                                            },
-                                            true,
-                                        )
-                                        .await;
-                                        self.disconnection().await?;
-                                        break 'send_all_files;
+                                        return self.cancelled().await;
                                     }
                                     _ => {}
                                 }
@@ -2224,7 +2209,7 @@ impl OutboundRequest {
         self.state.client_seq
     }
 
-    /// Once, 5 s into sending on direct Wi-Fi: is it far below normal (tens
+    /// Once, 10 s into sending on direct Wi-Fi: is it far below normal (tens
     /// of MB/s), and if so, why. The app hears it through the transfer's
     /// metadata and tells the user what helps.
     async fn check_send_speed(&mut self) {
@@ -2232,7 +2217,7 @@ impl OutboundRequest {
             return;
         };
         let secs = since.elapsed().as_secs_f64();
-        if secs < 5.0 {
+        if secs < 10.0 {
             return;
         }
         self.speed_checked = true;
@@ -2279,6 +2264,25 @@ impl OutboundRequest {
             true,
         )
         .await;
+    }
+
+    /// The send was cancelled: says goodbye, leaves the phone's network (or
+    /// stops our hotspot) and only then tells the UI, so whatever comes next
+    /// (Packet's own Wi-Fi) finds the Wi-Fi free. Ends the send.
+    async fn cancelled(&mut self) -> Result<(), anyhow::Error> {
+        let _ = self.disconnection().await;
+        if let Some(bwu) = self.bwu.take() {
+            let link = bwu._link;
+            let _ = tokio::task::spawn_blocking(move || drop(link)).await;
+        }
+        self.update_state(
+            |e| {
+                e.state = TransferState::Cancelled;
+            },
+            true,
+        )
+        .await;
+        Err(anyhow!(crate::errors::AppError::NotAnError))
     }
 
     /// Tells the UI what the connection is doing, so a send that waits for

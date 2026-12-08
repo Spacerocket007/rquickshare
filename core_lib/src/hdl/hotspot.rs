@@ -9,7 +9,7 @@
 use anyhow::anyhow;
 use rand::Rng;
 
-use super::wifi_direct::{host_command, run};
+use super::wifi_direct::{host_command, run, wireless_iface};
 
 pub struct Hotspot {
     pub iface: String,
@@ -90,6 +90,7 @@ impl PacketWifi {
     /// `ssid`: letters, digits and "-", up to 32. `password`: 8 to 63 letters
     /// and digits (what the helper accepts).
     pub async fn start(ssid: &str, password: &str) -> Result<Self, anyhow::Error> {
+        settle_wifi().await;
         let hotspot = Hotspot::start_with(ssid.to_string(), password.to_string(), "fast").await?;
         Ok(Self { hotspot })
     }
@@ -110,9 +111,50 @@ impl PacketWifi {
     }
 }
 
+/// Waits (up to 15 s) while the computer's Wi-Fi is still connecting, e.g.
+/// going back to its usual network right after a send left the phone's. The
+/// helper pauses a connected Wi-Fi and brings it back afterwards, but can't
+/// tell one that's still connecting, which would then fight the hotspot for
+/// the Wi-Fi card.
+async fn settle_wifi() {
+    let Some(iface) = wireless_iface() else {
+        return;
+    };
+    let prefix = format!("{iface}:");
+    for i in 0..30 {
+        let state = run(&["nmcli", "-t", "-f", "DEVICE,STATE", "device"])
+            .await
+            .ok()
+            .and_then(|out| {
+                out.lines()
+                    .find_map(|l| l.strip_prefix(&prefix).map(str::to_string))
+            })
+            .unwrap_or_default();
+        if !(state.starts_with("connecting") || state.starts_with("deactivating")) {
+            if i > 0 {
+                info!("Hotspot: {iface} is {state} now");
+            }
+            return;
+        }
+        if i == 0 {
+            info!("Hotspot: waiting for {iface} to finish connecting first");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 impl Drop for Hotspot {
     fn drop(&mut self) {
         info!("Hotspot: stopping {}", self.ssid);
-        let _ = host_command(&["pkexec", HELPER, "stop"]).output();
+        match host_command(&["pkexec", HELPER, "stop"]).output() {
+            Ok(out) if out.status.success() => info!("Hotspot: {} stopped", self.ssid),
+            Ok(out) => warn!(
+                "Hotspot: stopping {} failed ({}): {}",
+                self.ssid,
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Err(e) => warn!("Hotspot: couldn't run the helper to stop {}: {e}", self.ssid),
+        }
     }
 }

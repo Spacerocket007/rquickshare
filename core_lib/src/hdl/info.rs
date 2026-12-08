@@ -73,7 +73,7 @@ pub struct TransferMetadata {
     pub slow: Option<SlowSend>,
 }
 
-/// A send on direct Wi-Fi far below normal speed, measured 5 s in.
+/// A send on direct Wi-Fi far below normal speed, measured 10 s in (the first seconds can stall).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlowSend {
     pub cause: SlowCause,
