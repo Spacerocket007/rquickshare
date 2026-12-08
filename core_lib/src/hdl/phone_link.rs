@@ -126,10 +126,15 @@ impl PhoneLink {
                 ])
                 .await;
             }
+            // On its channel the phone's network is usually there within
+            // 7 s; one that isn't has most likely moved: switch to searching
+            // every channel early enough, before the phone gives up (it gave
+            // up 18 s after its offer once).
+            let wait = if attempt == 1 && pinned { "7" } else { "10" };
             match run(&[
                 "nmcli",
                 "--wait",
-                "10",
+                wait,
                 "connection",
                 "up",
                 "id",
