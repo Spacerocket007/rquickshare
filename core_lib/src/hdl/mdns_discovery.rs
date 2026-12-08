@@ -82,7 +82,11 @@ impl MDnsDiscovery {
 
                                     let ip_port = format!("{ip}:{port}");
                                     let fullname = info.get_fullname().to_string();
-                                    if TcpStream::connect(&ip_port).await.is_ok() {
+                                    let reachable = TcpStream::connect(&ip_port).await.is_ok();
+                                    if !reachable {
+                                        info!("MDnsDiscovery: {dn} is at {ip_port}, but doesn't answer there");
+                                    }
+                                    if reachable {
                                         let ei = EndpointInfo {
                                             fullname: fullname.clone(),
                                             id: ip_port,
@@ -110,6 +114,9 @@ impl MDnsDiscovery {
                                             ..Default::default()
                                         });
                                     }
+                                }
+                                ServiceEvent::ServiceFound(_, fullname) => {
+                                    debug!("MDnsDiscovery: found {fullname}, resolving");
                                 }
                                 ServiceEvent::SearchStarted(_) | ServiceEvent::SearchStopped(_) => {}
                                 _ => {}

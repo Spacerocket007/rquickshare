@@ -103,11 +103,58 @@ impl PacketWifi {
     /// Whether an address is on this network (the same /24 as the gateway):
     /// a phone found there joined Packet's Wi-Fi.
     pub fn has_address(&self, ip: &str) -> bool {
-        let prefix = |a: &str| a.rsplit_once('.').map(|(p, _)| p.to_string());
-        match (prefix(ip), prefix(&self.hotspot.gateway)) {
-            (Some(a), Some(b)) => a == b && ip != self.hotspot.gateway,
-            _ => false,
+        same_net(ip, &self.hotspot.gateway)
+    }
+
+    /// The devices on Packet's Wi-Fi right now, as the hotspot itself sees
+    /// them: a phone shows up as soon as it has joined, whether or not its
+    /// Quick Share is listening (which finding it to send needs). Owns what
+    /// it needs, so it can run on another thread.
+    pub fn stations(&self) -> impl std::future::Future<Output = Vec<String>> + Send + 'static {
+        let iface = self.hotspot.iface.clone();
+        let gateway = self.hotspot.gateway.clone();
+        async move {
+            // Joined with the right password ("authorized"), by Wi-Fi address.
+            if let Ok(out) = run(&["iw", "dev", &iface, "station", "dump"]).await {
+                let mut found = Vec::new();
+                let mut current: Option<String> = None;
+                for line in out.lines().map(str::trim) {
+                    if let Some(rest) = line.strip_prefix("Station ") {
+                        current = rest.split_whitespace().next().map(str::to_string);
+                    } else if line.starts_with("authorized:") && line.ends_with("yes") {
+                        if let Some(mac) = current.take() {
+                            found.push(mac);
+                        }
+                    }
+                }
+                return found;
+            }
+            // Without iw: the computer's neighbour table, by address.
+            let table = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
+            table
+                .lines()
+                .skip(1)
+                .filter_map(|line| {
+                    // IP address, HW type, flags, HW address, mask, device
+                    let f: Vec<&str> = line.split_whitespace().collect();
+                    let known = f.len() >= 6
+                        && f[5] == iface
+                        && f[2] != "0x0"
+                        && f[3] != "00:00:00:00:00:00"
+                        && same_net(f[0], &gateway);
+                    known.then(|| f[0].to_string())
+                })
+                .collect()
         }
+    }
+}
+
+/// `ip` is on the gateway's /24 and isn't the gateway itself.
+fn same_net(ip: &str, gateway: &str) -> bool {
+    let prefix = |a: &str| a.rsplit_once('.').map(|(p, _)| p.to_string());
+    match (prefix(ip), prefix(gateway)) {
+        (Some(a), Some(b)) => a == b && ip != gateway,
+        _ => false,
     }
 }
 
