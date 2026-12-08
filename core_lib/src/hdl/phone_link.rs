@@ -144,6 +144,23 @@ impl PhoneLink {
             {
                 Ok(_) => {
                     info!("PhoneLink: joined {ssid}");
+                    // Which channel the phone's network really is on, for the
+                    // log: a phone that just left its own Wi-Fi seems to put
+                    // it elsewhere than it said. Not in the way of the transfer.
+                    let (iface, ssid) = (iface.clone(), ssid.to_string());
+                    tokio::spawn(async move {
+                        let freq = run(&[
+                            "nmcli", "-t", "-f", "IN-USE,FREQ", "device", "wifi", "list",
+                            "--rescan", "no", "ifname", &iface,
+                        ])
+                        .await
+                        .ok()
+                        .and_then(|o| o.lines().find_map(|l| l.strip_prefix("*:")).map(str::to_string));
+                        info!(
+                            "PhoneLink: {ssid} is on {} (the phone said {mhz} MHz, try {attempt})",
+                            freq.as_deref().unwrap_or("an unknown channel")
+                        );
+                    });
                     return Ok(link);
                 }
                 Err(e) => {
