@@ -227,8 +227,9 @@ impl OutboundRequest {
         let join = self.bwu_join.as_mut();
         tokio::select! {
             _ = async { tokio::time::sleep_until(join_deadline.unwrap()).await }, if listener.is_some() => {
-                warn!("BandwidthUpgrade: the phone didn't join the hotspot, staying on Bluetooth");
+                warn!("BandwidthUpgrade: the phone didn't connect over Wi-Fi, staying on Bluetooth");
                 self.bwu = None;
+                self.set_link(TransferLink::WifiFailed).await;
             },
             joined = async move { join.unwrap().await }, if has_join => {
                 self.bwu_join = None;
@@ -1564,6 +1565,9 @@ impl OutboundRequest {
         let Some(frame) = v1_frame.bandwidth_upgrade_negotiation.as_ref() else {
             return Ok(());
         };
+        if frame.event_type() == EventType::UpgradePathRequest {
+            return self.on_phone_request(frame).await;
+        }
         if frame.event_type() == EventType::UpgradePathAvailable {
             let r = self.on_phone_offer(frame);
             if self.bwu_join.is_some() {
@@ -1671,6 +1675,103 @@ impl OutboundRequest {
             }
         }
         Ok(())
+    }
+
+    /// The phone asks us to start the move to a faster link instead of
+    /// offering one itself (UPGRADE_PATH_REQUEST): it does this when it
+    /// can't take connections, e.g. Quick Share isn't open on it. With the
+    /// phone on Packet's own Wi-Fi, offer a connection to us there; the
+    /// phone connects out to it, which it always can.
+    async fn on_phone_request(
+        &mut self,
+        frame: &location_nearby_connections::BandwidthUpgradeNegotiationFrame,
+    ) -> Result<(), anyhow::Error> {
+        use location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+            EventType, UpgradePathInfo, upgrade_path_info,
+        };
+
+        let request = frame
+            .upgrade_path_info
+            .as_ref()
+            .and_then(|p| p.upgrade_path_request.as_ref());
+        info!("BandwidthUpgrade: the phone asks us to start the move: {request:?}");
+        if self.bwu.is_some() || self.bwu_join.is_some() {
+            info!("BandwidthUpgrade: already moving, ignoring the request");
+            return Ok(());
+        }
+        let Some(w) = super::hotspot::packet_wifi_info() else {
+            info!("BandwidthUpgrade: Packet's Wi-Fi isn't on, nothing to offer");
+            return Ok(());
+        };
+        let takes_lan = request
+            .is_none_or(|r| r.mediums.is_empty() || r.mediums.contains(&(Medium::WifiLan as i32)));
+        if !takes_lan {
+            info!(
+                "BandwidthUpgrade: the phone doesn't ask for the local network, nothing to offer"
+            );
+            return Ok(());
+        }
+        let ip = std::net::Ipv4Addr::from(w.ip);
+        if ip.is_unspecified() {
+            info!("BandwidthUpgrade: no address on Packet's Wi-Fi, nothing to offer");
+            return Ok(());
+        }
+        let listener = match tokio::net::TcpListener::bind((ip, 0)).await {
+            Ok(l) => l,
+            Err(e) => {
+                warn!("BandwidthUpgrade: can't listen on Packet's Wi-Fi ({ip}): {e}");
+                return Ok(());
+            }
+        };
+        let port = listener.local_addr()?.port();
+
+        let info = UpgradePathInfo {
+            medium: Some(Medium::WifiLan.into()),
+            wifi_lan_socket: Some(upgrade_path_info::WifiLanSocket {
+                ip_address: Some(w.ip.to_vec()),
+                wifi_port: Some(port as i32),
+                ..Default::default()
+            }),
+            supports_disabling_encryption: Some(false),
+            supports_client_introduction_ack: Some(true),
+            ..Default::default()
+        };
+        let offer = location_nearby_connections::OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(location_nearby_connections::V1Frame {
+                r#type: Some(
+                    location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
+                        .into(),
+                ),
+                bandwidth_upgrade_negotiation: Some(
+                    location_nearby_connections::BandwidthUpgradeNegotiationFrame {
+                        event_type: Some(EventType::UpgradePathAvailable.into()),
+                        upgrade_path_info: Some(info),
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            }),
+        };
+
+        self.bwu = Some(Box::new(BwuHost {
+            _link: Box::new(()),
+            label: format!("Packet's Wi-Fi ({} MHz)", w.mhz),
+            mhz: w.mhz,
+            listener: Some(listener),
+            join_deadline: tokio::time::Instant::now() + Duration::from_secs(20),
+            new_socket: None,
+            sent_last_write: false,
+            got_last_write: false,
+            sent_safe_to_close: false,
+            got_safe_to_close: false,
+            pending: Vec::new(),
+        }));
+        // The fast link is on its way: don't start over Bluetooth meanwhile.
+        self.send_after = None;
+        self.set_link(TransferLink::PreparingWifi).await;
+        info!("BandwidthUpgrade: offering Packet's Wi-Fi at {ip}:{port} (UPGRADE_PATH_AVAILABLE)");
+        self.encrypt_and_send(&offer).await
     }
 
     /// The phone (receiving, so hosting the fast link) offers its network:
