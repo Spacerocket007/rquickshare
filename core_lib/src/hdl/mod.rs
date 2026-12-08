@@ -47,6 +47,7 @@ pub use bluetooth::*;
 mod inbound;
 pub use inbound::*;
 mod hotspot;
+pub use hotspot::PacketWifi;
 mod phone_link;
 mod wifi_direct;
 

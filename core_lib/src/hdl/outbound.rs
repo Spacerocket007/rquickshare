@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 
-use crate::hdl::info::TransferLink;
+use crate::hdl::info::{SlowCause, SlowSend, TransferLink};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use libaes::{AES_256_KEY_LEN, Cipher};
@@ -99,6 +99,14 @@ pub struct OutboundRequest {
     // LAST_WRITE / SAFE_TO_CLOSE that came while the join was finishing.
     early_last_write: bool,
     early_safe_to_close: bool,
+    // The connection on direct Wi-Fi (owned by `socket`), for its speed
+    // numbers, and since when it carries the files.
+    wifi_fd: Option<i32>,
+    wifi_since: Option<tokio::time::Instant>,
+    // The speed on direct Wi-Fi was checked (once per send).
+    speed_checked: bool,
+    // The Wi-Fi here was on a radar channel when we joined the phone's.
+    radar_here: bool,
 }
 
 /// The phone's network, joined, with a connection to the phone on it.
@@ -108,6 +116,8 @@ struct JoinedLink {
     stream: tokio::net::TcpStream,
     label: String,
     mhz: i32,
+    // The Wi-Fi we left for it was on a radar channel.
+    radar: bool,
 }
 
 // Written by hand because the connection itself has no Debug output.
@@ -143,6 +153,7 @@ impl OutboundRequest {
                 total_bytes: Default::default(),
                 ack_bytes: Default::default(),
                 link: None,
+                slow: None,
             },
             OutboundPayload::Text { text, text_type } => {
                 let (payload_kind, transfer_payload) = match text_type {
@@ -168,6 +179,7 @@ impl OutboundRequest {
                     total_bytes: text.len() as u64,
                     ack_bytes: Default::default(),
                     link: None,
+                    slow: None,
                 }
             }
         };
@@ -200,6 +212,10 @@ impl OutboundRequest {
             bwu_join: None,
             early_last_write: false,
             early_safe_to_close: false,
+            wifi_fd: None,
+            wifi_since: None,
+            speed_checked: false,
+            radar_here: false,
         }
     }
 
@@ -1251,13 +1267,19 @@ impl OutboundRequest {
                         break;
                     }
 
-                    // Small blocks: on Bluetooth so Cancel is checked about every second,
-                    // on direct Wi-Fi to test whether the phone acks big blocks slowly.
+                    // Small blocks on Bluetooth, so Cancel is checked about
+                    // every second. Big ones on Wi-Fi (direct or a network):
+                    // the phone does some work for every block, and at 32 KB
+                    // that capped a send over Packet's Wi-Fi at ~23 MB/s.
                     let on_wifi = matches!(
                         self.state.transfer_metadata.as_ref().and_then(|t| t.link.as_ref()),
                         Some(TransferLink::DirectWifi { .. })
                     );
-                    let chunk = if on_wifi { 64 * 1024 } else { 32 * 1024 };
+                    let chunk = if self.via_ble && !on_wifi {
+                        32 * 1024
+                    } else {
+                        512 * 1024
+                    };
                     let mut buffer = vec![0u8; self.prime_chunk.unwrap_or(chunk)];
                     let bytes_read = curr_state.file.as_ref().unwrap().read(&mut buffer)?;
 
@@ -1329,6 +1351,9 @@ impl OutboundRequest {
                     true,
                 )
                 .await;
+                if !self.speed_checked {
+                    self.check_send_speed().await;
+                }
 
                 // If we just sent the last bytes of the file, mark it as finished
                 if curr_state.bytes_transferred + bytes_read as i64 == curr_state.total_size {
@@ -1628,6 +1653,12 @@ impl OutboundRequest {
                 let mhz = self.bwu.as_ref().map_or(0, |b| b.mhz);
                 self.set_link(TransferLink::DirectWifi { mhz }).await;
 
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsRawFd;
+                    self.wifi_fd = Some(new_socket.as_raw_fd());
+                }
+                self.wifi_since = Some(tokio::time::Instant::now());
                 let mut old = std::mem::replace(&mut self.socket, Box::new(new_socket));
                 self.header_len = 0;
                 self.plain_frames = self.phone_plain;
@@ -1692,6 +1723,7 @@ impl OutboundRequest {
                         stream,
                         label: format!("the local network ({addr})"),
                         mhz: 0,
+                        radar: false,
                     })
                 }
                 .await;
@@ -1743,6 +1775,9 @@ impl OutboundRequest {
         self.bwu_join = Some(rx);
         tokio::spawn(async move {
             let result = async {
+                // Before joining takes us off it: is the Wi-Fi here on a
+                // radar channel? Tells a slow send's likely cause later.
+                let radar = wifi_radar_channel().await.is_some();
                 let link = super::phone_link::PhoneLink::join(&ssid, &password, mhz).await?;
                 let ip: std::net::Ipv4Addr = match gateway.parse() {
                     Ok(ip) if ip != std::net::Ipv4Addr::UNSPECIFIED => ip,
@@ -1758,6 +1793,7 @@ impl OutboundRequest {
                     stream,
                     label: format!("the phone's Wi-Fi {ssid} ({mhz} MHz)"),
                     mhz,
+                    radar,
                 })
             }
             .await;
@@ -1771,6 +1807,7 @@ impl OutboundRequest {
     async fn on_joined(&mut self, j: JoinedLink) -> Result<(), anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
 
+        self.radar_here = j.radar;
         self.bwu = Some(Box::new(BwuHost {
             _link: Box::new(j.link),
             label: j.label,
@@ -2187,6 +2224,63 @@ impl OutboundRequest {
         self.state.client_seq
     }
 
+    /// Once, 5 s into sending on direct Wi-Fi: is it far below normal (tens
+    /// of MB/s), and if so, why. The app hears it through the transfer's
+    /// metadata and tells the user what helps.
+    async fn check_send_speed(&mut self) {
+        let (Some(fd), Some(since)) = (self.wifi_fd, self.wifi_since) else {
+            return;
+        };
+        let secs = since.elapsed().as_secs_f64();
+        if secs < 5.0 {
+            return;
+        }
+        self.speed_checked = true;
+        let Some(s) = tcp_stats(fd) else {
+            info!("Sending: no speed numbers for the direct Wi-Fi connection");
+            return;
+        };
+        let rate = s.bytes_acked as f64 / secs;
+        let held_pct = (s.rwnd_limited_us * 100).checked_div(s.busy_us).unwrap_or(0);
+        info!(
+            "Sending: {:.1} MB/s on direct Wi-Fi; the phone takes {} KB at a time, held us back {held_pct}% of the time, round trip {:.1} ms",
+            rate / 1e6,
+            s.snd_wnd / 1024,
+            s.rtt_us as f64 / 1000.0
+        );
+        let left = self
+            .state
+            .transfer_metadata
+            .as_ref()
+            .map_or(0, |m| m.total_bytes.saturating_sub(m.ack_bytes));
+        let secs_left = (left as f64 / rate.max(1.0)) as u64;
+        // Normal is 30-60 MB/s, 2-8 MB/s when something's wrong. Not worth
+        // a word when it's done within half a minute anyway.
+        if rate >= 15e6 || secs_left < 30 {
+            return;
+        }
+        // A phone with tiny network buffers lets only a few KB through at a
+        // time and makes us wait for it nearly all the time; otherwise the
+        // link itself is slow.
+        let cause = if s.snd_wnd > 0 && s.snd_wnd < 128 * 1024 && (held_pct >= 50 || s.busy_us == 0) {
+            SlowCause::PhoneWeakSignal
+        } else if self.radar_here {
+            SlowCause::PhoneOnRadarWifi
+        } else {
+            SlowCause::SlowLink
+        };
+        info!("Sending slowly: {cause:?}, about {secs_left} s left");
+        self.update_state(
+            |e| {
+                if let Some(m) = e.transfer_metadata.as_mut() {
+                    m.slow = Some(SlowSend { cause, secs_left });
+                }
+            },
+            true,
+        )
+        .await;
+    }
+
     /// Tells the UI what the connection is doing, so a send that waits for
     /// the fast link doesn't look stuck.
     async fn set_link(&mut self, link: TransferLink) {
@@ -2303,6 +2397,51 @@ const CLIENT_CHANNELS: [i32; 20] = [
 const CHANNELS_2_4: [i32; 11] = [
     2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
 ];
+
+/// The kernel's numbers for a TCP connection we send on (TCP_INFO).
+struct TcpStats {
+    /// How much the phone lets us send before it confirms (its window).
+    snd_wnd: u32,
+    rtt_us: u32,
+    /// Time spent sending, and the part of it the phone's window held us back.
+    busy_us: u64,
+    rwnd_limited_us: u64,
+    bytes_acked: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn tcp_stats(fd: i32) -> Option<TcpStats> {
+    // struct tcp_info from <linux/tcp.h>; snd_wnd came with Linux 5.4.
+    let mut buf = [0u8; 256];
+    let mut len = buf.len() as libc::socklen_t;
+    // SAFETY: fd is the open socket `self.socket` owns, buf and len are ours.
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if r != 0 || (len as usize) < 232 {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_ne_bytes(buf[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_ne_bytes(buf[o..o + 8].try_into().unwrap());
+    Some(TcpStats {
+        rtt_us: u32_at(68),
+        bytes_acked: u64_at(120),
+        busy_us: u64_at(168),
+        rwnd_limited_us: u64_at(176),
+        snd_wnd: u32_at(228),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tcp_stats(_fd: i32) -> Option<TcpStats> {
+    None
+}
 
 /// The laptop's Wi-Fi frequency (MHz) and network name, if it's on a radar
 /// (DFS) channel.

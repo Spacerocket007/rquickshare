@@ -7,6 +7,7 @@ static OFFLINE_TRANSFERS: AtomicBool = AtomicBool::new(false);
 static KEEP_WIFI: AtomicBool = AtomicBool::new(false);
 static PREFER_DIRECT: AtomicBool = AtomicBool::new(false);
 static SEND_2G: AtomicBool = AtomicBool::new(false);
+static LOOK_ON_PACKET_WIFI: AtomicBool = AtomicBool::new(false);
 
 /// Transfers without a shared network: accept phones over Bluetooth, then
 /// move the transfer to a Wi-Fi hotspot run by this computer.
@@ -53,6 +54,17 @@ pub fn set_prefer_direct(enabled: bool) {
 
 pub(crate) fn announce_on_network() -> bool {
     !(PREFER_DIRECT.load(Ordering::Relaxed) && bluetooth_enabled())
+}
+
+/// While Packet's own Wi-Fi is up: look for phones on the local network too
+/// (the phone that joined it), also with direct Wi-Fi preferred. Applies
+/// when the search is started again.
+pub fn set_look_on_packet_wifi(enabled: bool) {
+    LOOK_ON_PACKET_WIFI.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn look_on_packet_wifi() -> bool {
+    LOOK_ON_PACKET_WIFI.load(Ordering::Relaxed)
 }
 
 /// For the next sends: ask the phone for a 2.4 GHz link (when its Wi-Fi is on

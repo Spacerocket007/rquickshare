@@ -260,6 +260,7 @@ impl InboundRequest {
                     total_bytes: 0,
                     ack_bytes: 0,
                     link: None,
+                    slow: None,
                 };
                 self.update_state(
                     |e: &mut InnerState| {
@@ -1093,6 +1094,7 @@ impl InboundRequest {
                 total_bytes,
                 ack_bytes: Default::default(),
                 link: None,
+                slow: None,
             };
 
             info!("Asking for user consent: {:?}", metadata);
@@ -1122,6 +1124,7 @@ impl InboundRequest {
                         total_bytes: Default::default(),
                         ack_bytes: Default::default(),
                         link: None,
+                        slow: None,
                     };
 
                     info!("Asking for user consent: {:?}", metadata);
@@ -1147,6 +1150,7 @@ impl InboundRequest {
                         total_bytes: Default::default(),
                         ack_bytes: Default::default(),
                         link: None,
+                        slow: None,
                     };
 
                     info!("Asking for user consent: {:?}", metadata);
@@ -1181,6 +1185,7 @@ impl InboundRequest {
                 total_bytes: Default::default(),
                 ack_bytes: Default::default(),
                 link: None,
+                slow: None,
             };
 
             self.update_state(

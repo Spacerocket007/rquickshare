@@ -25,8 +25,10 @@ use crate::manager::TcpServer;
 pub mod channel;
 mod config;
 pub mod errors;
-pub use config::{set_offline_transfers, set_prefer_direct, set_send_over_2g};
-pub use hdl::info::TransferLink;
+pub use config::{
+    set_look_on_packet_wifi, set_offline_transfers, set_prefer_direct, set_send_over_2g,
+};
+pub use hdl::info::{SlowCause, SlowSend, TransferLink};
 pub mod hdl;
 pub mod manager;
 pub mod utils;
@@ -264,7 +266,7 @@ impl RQS {
             }
         }
 
-        if config::announce_on_network() {
+        if config::announce_on_network() || config::look_on_packet_wifi() {
             let discovery = MDnsDiscovery::new(sender)?;
             tracker.spawn(async move { discovery.run(ctk.clone()).await });
         } else {

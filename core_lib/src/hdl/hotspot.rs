@@ -34,9 +34,6 @@ impl Hotspot {
     /// Starts the hotspot through the root helper (installed once with
     /// build-aux/hotspot/install.sh; polkit lets the active user run it).
     pub async fn start() -> Result<Self, anyhow::Error> {
-        let ssid = format!("DIRECT-{}-Packet", random(4));
-        let password = random(16);
-        info!("Hotspot: starting {ssid}");
         // Speed first: on a 2.4 GHz connection the helper pauses it for the
         // transfer to use 5 GHz. The "keep Wi-Fi" setting keeps it instead.
         let pref = if crate::config::keep_wifi() {
@@ -44,6 +41,15 @@ impl Hotspot {
         } else {
             "fast"
         };
+        Self::start_with(format!("DIRECT-{}-Packet", random(4)), random(16), pref).await
+    }
+
+    async fn start_with(
+        ssid: String,
+        password: String,
+        pref: &str,
+    ) -> Result<Self, anyhow::Error> {
+        info!("Hotspot: starting {ssid}");
         let out = run(&["pkexec", HELPER, "start", &ssid, &password, pref])
             .await
             .map_err(|e| anyhow!("hotspot helper failed (is it installed? build-aux/hotspot/install.sh): {e}"))?;
@@ -64,6 +70,43 @@ impl Hotspot {
             gateway,
             shares_main_iface: false,
         })
+    }
+}
+
+/// Packet's own Wi-Fi: the hotspot under a fixed name and password. A phone
+/// that has joined it once and chose "always connect" joins it again by
+/// itself (in about 5 s when it has no other Wi-Fi), or right away from the
+/// QR code. As its main network, it gives the phone Wi-Fi-sized network
+/// buffers: on weak mobile data (2G) Android caps every transfer to the
+/// phone at 6-8 MB/s, even direct Wi-Fi. The files then go over this network.
+/// Uses a free 5 GHz channel, 80 MHz wide when it can, and pauses the
+/// computer's own Wi-Fi meanwhile. Stops when dropped (which blocks for a
+/// moment: drop it off the UI thread).
+pub struct PacketWifi {
+    hotspot: Hotspot,
+}
+
+impl PacketWifi {
+    /// `ssid`: letters, digits and "-", up to 32. `password`: 8 to 63 letters
+    /// and digits (what the helper accepts).
+    pub async fn start(ssid: &str, password: &str) -> Result<Self, anyhow::Error> {
+        let hotspot = Hotspot::start_with(ssid.to_string(), password.to_string(), "fast").await?;
+        Ok(Self { hotspot })
+    }
+
+    /// The computer's address on it, e.g. 10.42.99.1.
+    pub fn gateway(&self) -> &str {
+        &self.hotspot.gateway
+    }
+
+    /// Whether an address is on this network (the same /24 as the gateway):
+    /// a phone found there joined Packet's Wi-Fi.
+    pub fn has_address(&self, ip: &str) -> bool {
+        let prefix = |a: &str| a.rsplit_once('.').map(|(p, _)| p.to_string());
+        match (prefix(ip), prefix(&self.hotspot.gateway)) {
+            (Some(a), Some(b)) => a == b && ip != self.hotspot.gateway,
+            _ => false,
+        }
     }
 }
 
