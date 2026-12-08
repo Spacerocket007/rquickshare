@@ -50,9 +50,26 @@ impl Hotspot {
         pref: &str,
     ) -> Result<Self, anyhow::Error> {
         info!("Hotspot: starting {ssid}");
-        let out = run(&["pkexec", HELPER, "start", &ssid, &password, pref])
-            .await
-            .map_err(|e| anyhow!("hotspot helper failed (is it installed? build-aux/hotspot/install.sh): {e}"))?;
+        let args = ["pkexec", HELPER, "start", ssid.as_str(), password.as_str(), pref];
+        let mut tries = 0;
+        let out = loop {
+            tries += 1;
+            match run(&args).await {
+                Ok(out) => break out,
+                // NetworkManager can still hold the hotspot's new interface
+                // for a moment: hostapd then can't take it ("Match already
+                // configured"). The next try gets a fresh one.
+                Err(e) if tries < 3 && e.to_string().contains("Match already configured") => {
+                    warn!("Hotspot: the Wi-Fi card was still busy, trying again ({tries})");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                Err(e) => {
+                    return Err(anyhow!(
+                        "hotspot helper failed (is it installed? build-aux/hotspot/install.sh): {e}"
+                    ))
+                }
+            }
+        };
         let field = |k: &str| {
             out.split_whitespace()
                 .find_map(|kv| kv.strip_prefix(&format!("{k}=")).map(str::to_string))

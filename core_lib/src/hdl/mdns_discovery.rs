@@ -19,6 +19,14 @@ pub struct EndpointInfo {
     pub present: Option<bool>,
 }
 
+/// Whether something takes connections at `ip_port` (within 2 s).
+async fn answers(ip_port: &str) -> bool {
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), TcpStream::connect(ip_port)).await,
+        Ok(Ok(_))
+    )
+}
+
 pub struct MDnsDiscovery {
     daemon: ServiceDaemon,
     sender: broadcast::Sender<EndpointInfo>,
@@ -82,23 +90,39 @@ impl MDnsDiscovery {
 
                                     let ip_port = format!("{ip}:{port}");
                                     let fullname = info.get_fullname().to_string();
-                                    let reachable = TcpStream::connect(&ip_port).await.is_ok();
-                                    if !reachable {
-                                        info!("MDnsDiscovery: {dn} is at {ip_port}, but doesn't answer there");
-                                    }
-                                    if reachable {
-                                        let ei = EndpointInfo {
-                                            fullname: fullname.clone(),
-                                            id: ip_port,
-                                            name: Some(dn),
-                                            ip: Some(ip.to_string()),
-                                            port: Some(port.to_string()),
-                                            rtype: Some(dt),
-                                            present: Some(true),
-                                        };
+                                    let ei = EndpointInfo {
+                                        fullname: fullname.clone(),
+                                        id: ip_port.clone(),
+                                        name: Some(dn.clone()),
+                                        ip: Some(ip.to_string()),
+                                        port: Some(port.to_string()),
+                                        rtype: Some(dt),
+                                        present: Some(true),
+                                    };
+                                    cache.insert(fullname.clone(), ei.clone());
+                                    if answers(&ip_port).await {
                                         info!("ServiceResolved: Resolved a new service: {:?}", ei);
-                                        cache.insert(fullname.clone(), ei.clone());
                                         let _ = self.sender.send(ei);
+                                    } else {
+                                        // A phone that just joined a network can announce
+                                        // itself a moment before it takes connections there.
+                                        info!("MDnsDiscovery: {dn} is at {ip_port}, but doesn't answer there yet");
+                                        let sender = self.sender.clone();
+                                        let ctk = ctk.clone();
+                                        tokio::spawn(async move {
+                                            for _ in 0..10 {
+                                                tokio::select! {
+                                                    _ = ctk.cancelled() => return,
+                                                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                                                }
+                                                if answers(&ei.id).await {
+                                                    info!("ServiceResolved: answers now: {:?}", ei);
+                                                    let _ = sender.send(ei);
+                                                    return;
+                                                }
+                                            }
+                                            info!("MDnsDiscovery: {dn} never answered at {}", ei.id);
+                                        });
                                     }
                                 }
                                 ServiceEvent::ServiceRemoved(_, fullname) => {
