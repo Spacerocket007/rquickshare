@@ -47,6 +47,7 @@ pub(super) async fn leave_leftover() {
     info!("PhoneLink: a previous run left the computer on a phone's network, leaving it");
     if let Some(iface) = wireless_iface() {
         let _ = run(&["nmcli", "--wait", "0", "device", "connect", &iface]).await;
+        let _ = run(&["nmcli", "device", "set", &iface, "autoconnect", "yes"]).await;
     }
 }
 
@@ -232,5 +233,10 @@ impl Drop for PhoneLink {
         let _ = host_command(&["nmcli", "connection", "delete", "id", &self.name]).output();
         // Back to the usual network right away, without waiting for it.
         let _ = host_command(&["nmcli", "--wait", "0", "device", "connect", &self.iface]).output();
+        // The join's "device disconnect" turned NetworkManager's automatic
+        // reconnecting off for this device, and the request above fails
+        // when the usual network isn't there right now (a router
+        // restarting): turn it back on, so it reconnects once it is.
+        let _ = host_command(&["nmcli", "device", "set", &self.iface, "autoconnect", "yes"]).output();
     }
 }
