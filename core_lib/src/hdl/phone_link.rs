@@ -106,7 +106,26 @@ impl PhoneLink {
         // that hasn't found it after 10 s rarely does (one ran 18 s for
         // nothing; the next found it in 8), and the phone gives up about
         // 25 s after its offer: so start a fresh search every 10 s.
+        let pinned = band_channel(mhz).is_some();
         for attempt in 1..=3 {
+            // The first try looks on the channel the phone named. If that
+            // fails, the phone may have moved its network (it can, when it
+            // leaves its own Wi-Fi at that moment): search every channel.
+            if attempt == 2 && pinned {
+                info!("PhoneLink: searching every channel for {ssid}");
+                let _ = run(&[
+                    "nmcli",
+                    "connection",
+                    "modify",
+                    "id",
+                    &name,
+                    "802-11-wireless.channel",
+                    "0",
+                    "802-11-wireless.band",
+                    "",
+                ])
+                .await;
+            }
             match run(&[
                 "nmcli",
                 "--wait",

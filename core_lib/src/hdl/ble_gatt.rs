@@ -278,7 +278,9 @@ impl BleDiscovery {
                     // A phone paired with this computer: BlueZ shows all its
                     // changing addresses as this one fixed address. Log what
                     // it advertises, to see whether we'd find it.
-                    if !matches!(device.address_type().await, Ok(bluer::AddressType::LeRandom))
+                    let le_random =
+                        matches!(device.address_type().await, Ok(bluer::AddressType::LeRandom));
+                    if !le_random
                         && last_fixed_log
                             .get(&addr)
                             .is_none_or(|t| t.elapsed() > Duration::from_secs(30))
@@ -296,6 +298,14 @@ impl BleDiscovery {
                         );
                     }
                     if !has_nearby {
+                        continue;
+                    }
+                    // Phones advertise Quick Share from rotating Bluetooth LE
+                    // addresses. A device with a fixed address may also speak
+                    // classic Bluetooth, and BlueZ would connect over that
+                    // instead, which shows a pairing request on that phone
+                    // (someone else's, usually). Leave those alone.
+                    if !le_random {
                         continue;
                     }
                     {

@@ -46,6 +46,19 @@ const RFCOMM_CHANNEL: u16 = 23;
 static TEMP_PAIRED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<bluer::Address>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Phones whose code pairing our agent accepted, waiting for their Quick
+/// Share connection (see the agent's `request_confirmation`).
+static CODE_PAIRED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<bluer::Address>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A phone nearby is sharing right now (its Quick Share advertisement was
+/// seen lately) and we're visible.
+static SHARING_NEARBY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long a phone whose code pairing we accepted has to connect to Quick
+/// Share before the pairing is undone.
+const CODE_PAIRING_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// First 3 bytes of SHA-256("NearbySharing"), as in the mDNS service name.
 const SERVICE_ID_HASH: [u8; 3] = [0xFC, 0x9F, 0x5E];
 
@@ -195,15 +208,39 @@ impl BluetoothServer {
                 }
             })
         }));
-        // Anything that needs a code (numeric comparison, passkey, PIN) would
-        // create a lasting pairing: refuse it, but log it so we can see it.
-        agent.request_confirmation = Some(Box::new(|req| {
+        // A code pairing (numeric comparison) comes from a phone that still
+        // has this computer in its paired devices while the computer doesn't
+        // (paired once, then removed here only). Refused, the transfer fails.
+        // So while a phone nearby is sharing, accept it over classic
+        // Bluetooth (the phone shows the code and its owner confirms there),
+        // and keep it only if that phone then connects to Quick Share: both
+        // sides are paired again, as the phone expects. Anything else (Bluetooth
+        // LE, nobody sharing) is refused.
+        let agent_adapter = adapter.clone();
+        agent.request_confirmation = Some(Box::new(move |req| {
+            let adapter = agent_adapter.clone();
             Box::pin(async move {
-                warn!(
-                    "{INNER_NAME}: refusing code pairing (confirm {:06}) from {}",
+                let classic = match adapter.device(req.device) {
+                    Ok(d) => !matches!(d.address_type().await, Ok(bluer::AddressType::LeRandom)),
+                    Err(_) => false,
+                };
+                if !classic || !SHARING_NEARBY.load(std::sync::atomic::Ordering::SeqCst) {
+                    warn!(
+                        "{INNER_NAME}: refusing code pairing (confirm {:06}) from {}",
+                        req.passkey, req.device
+                    );
+                    return Err(ReqError::Rejected);
+                }
+                info!(
+                    "{INNER_NAME}: accepting code pairing (confirm {:06}) from {}: a phone that still has this computer paired",
                     req.passkey, req.device
                 );
-                Err(ReqError::Rejected)
+                CODE_PAIRED.lock().unwrap().insert(req.device);
+                tokio::spawn(async move {
+                    tokio::time::sleep(CODE_PAIRING_WAIT).await;
+                    undo_unused_code_pairing(&adapter, req.device).await;
+                });
+                Ok(())
             })
         }));
         let _agent = match session.register_agent(agent).await {
@@ -295,6 +332,7 @@ impl BluetoothServer {
                         adv_handle = advertise().await;
                     } else {
                         info!("{INNER_NAME}: hidden from others, advertising stopped");
+                        SHARING_NEARBY.store(false, std::sync::atomic::Ordering::SeqCst);
                         adv_handle = None;
                         let _ = adapter.set_discoverable(old_discoverable).await;
                         if coded_until.take().is_some() {
@@ -309,6 +347,7 @@ impl BluetoothServer {
                     if !visible {
                         continue;
                     }
+                    SHARING_NEARBY.store(true, std::sync::atomic::Ordering::SeqCst);
                     if coded_until.is_none() {
                         info!("{INNER_NAME}: a phone nearby is sharing, using the Quick Share Bluetooth name");
                         if let Err(e) = adapter.set_alias(bt_name.clone()).await {
@@ -318,6 +357,7 @@ impl BluetoothServer {
                     coded_until = Some(tokio::time::Instant::now() + CODED_FOR);
                 }
                 _ = async move { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                    SHARING_NEARBY.store(false, std::sync::atomic::Ordering::SeqCst);
                     info!("{INNER_NAME}: nobody sharing nearby, Bluetooth name back to {old_alias:?}");
                     if let Err(e) = adapter.set_alias(old_alias.clone()).await {
                         warn!("{INNER_NAME}: couldn't restore the Bluetooth name: {e}");
@@ -338,6 +378,10 @@ impl BluetoothServer {
                     match request.accept() {
                         Ok(stream) => {
                             info!("{INNER_NAME}: accepted {addr}");
+                            let code_paired = CODE_PAIRED.lock().unwrap().remove(&addr);
+                            if code_paired {
+                                info!("{INNER_NAME}: keeping the pairing with {addr}: it's the phone that's sharing");
+                            }
                             coded_until = coded_until.map(|_| tokio::time::Instant::now() + CODED_FOR);
                             let adapter = adapter.clone();
                             let sender = self.sender.clone();
@@ -352,6 +396,7 @@ impl BluetoothServer {
             }
         };
 
+        SHARING_NEARBY.store(false, std::sync::atomic::Ordering::SeqCst);
         // Put the adapter back the way it was.
         for (what, r) in [
             ("discoverable", adapter.set_discoverable(old_discoverable).await),
@@ -422,6 +467,24 @@ async fn forget_temporary_pairing(adapter: &bluer::Adapter, addr: bluer::Address
     match adapter.remove_device(addr).await {
         Ok(()) => info!("{INNER_NAME}: forgot the temporary pairing with {addr}"),
         Err(e) => debug!("{INNER_NAME}: couldn't forget the temporary pairing with {addr}: {e}"),
+    }
+}
+
+/// A code pairing we accepted whose phone never connected to Quick Share:
+/// undo it, so nothing stays paired that didn't come to share.
+async fn undo_unused_code_pairing(adapter: &bluer::Adapter, addr: bluer::Address) {
+    if !CODE_PAIRED.lock().unwrap().remove(&addr) {
+        return;
+    }
+    let Ok(device) = adapter.device(addr) else {
+        return;
+    };
+    if device.is_trusted().await.unwrap_or(true) {
+        return;
+    }
+    match adapter.remove_device(addr).await {
+        Ok(()) => info!("{INNER_NAME}: {addr} didn't connect to Quick Share, undid its pairing"),
+        Err(e) => debug!("{INNER_NAME}: couldn't undo the pairing with {addr}: {e}"),
     }
 }
 
